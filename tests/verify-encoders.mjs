@@ -57,6 +57,91 @@ test("evaluates real MoonLight moonlive/layouts/*.mll files when present", () =>
   }
 });
 
+test("evaluates 128x128 stacked round HUB75 .mll layout with addGap() and preserves full bounds", () => {
+  const stacked128Round = `
+class Stacked128RoundLayout {
+  byte swapPanels = 1; // 1 = the other panel is on top
+  byte flipTop = 0;    // 1 = top panel is mounted upside down
+  byte flipBottom = 0; // 1 = bottom panel is mounted upside down
+  byte round = 1;      // 1 = the corners outside the circle are gaps
+  byte radius = 64;    // the circle's radius in lights
+  byte mirrorX = 1;    // 1 = the picture flips left to right
+  byte mirrorY = 1;    // 1 = the picture flips top to bottom
+
+  int dimensions() { return 2; }
+
+  void defineControls() {
+    addControl("swapPanels", swapPanels, 0, 1);
+    addControl("flipTop", flipTop, 0, 1);
+    addControl("flipBottom", flipBottom, 0, 1);
+    addControl("round", round, 0, 1);
+    addControl("radius", radius, 32, 64);
+    addControl("mirrorX", mirrorX, 0, 1);
+    addControl("mirrorY", mirrorY, 0, 1);
+  }
+
+  void placeLights() {
+    int r2 = 4 * radius * radius;
+    for (int r = 0; r < 128; r = r + 1) {
+      int half = r / 64;
+      int rr = r % 64;
+      int pair = rr / 32;
+      int prow = half * 32 + rr % 32;
+      int top = 0;
+      if (pair == swapPanels) { top = 1; }
+      int flip = flipBottom;
+      int baseY = 64;
+      if (top == 1) { flip = flipTop; baseY = 0; }
+      for (int x = 0; x < 128; x = x + 1) {
+        int px = x;
+        int py = baseY + prow;
+        if (flip == 1) { px = 127 - x; py = baseY + 63 - prow; }
+        if (mirrorX == 1) { px = 127 - px; }
+        if (mirrorY == 1) { py = 127 - py; }
+        int dx = 2 * px + 1 - 128;
+        int dy = 2 * py + 1 - 128;
+        if (round == 1 && dx * dx + dy * dy > r2) { addGap(px, py, 0); }
+        else { addLight(px, py, 0); }
+      }
+    }
+  }
+}`;
+
+  const res = evaluateMll(stacked128Round);
+  assert.equal(res.className, "Stacked128RoundLayout");
+  assert.equal(res.width, 128);
+  assert.equal(res.height, 128);
+  assert.equal(res.lightCount, 12892);
+  assert.equal(res.gapCount, 3492);
+  assert.equal(res.totalSlots, 16384);
+  assert.equal(res.controls.find((c) => c.name === "radius")?.description, "the circle's radius in lights");
+
+  // Smaller radius darkens an outer ring with gaps while preserving the 128x128 box
+  const smaller = evaluateMll(stacked128Round, { radius: 32 });
+  assert.equal(smaller.width, 128);
+  assert.equal(smaller.height, 128);
+  assert.equal(smaller.totalSlots, 16384);
+  assert.ok(smaller.lightCount < res.lightCount && smaller.gapCount > res.gapCount);
+
+  // round = 0 lights every slot in the 128x128 square
+  const full = evaluateMll(stacked128Round, { round: 0 });
+  assert.equal(full.width, 128);
+  assert.equal(full.height, 128);
+  assert.equal(full.lightCount, 16384);
+  assert.equal(full.gapCount, 0);
+});
+
+test("catches infinite loops and runaway recursion in .mll scripts", () => {
+  assert.throws(
+    () => evaluateMll("class Loop { void placeLights() { while (1) {} } }"),
+    /exceeded execution limit/,
+  );
+  assert.throws(
+    () => evaluateMll("class Rec { void f() { f(); } void placeLights() { f(); } }"),
+    /exceeded recursion limit/,
+  );
+});
+
 test("faststart MJPEG MP4 muxer puts moov before mdat and exact stco offset", () => {
   const frames = [fakeJpeg(1, 50), fakeJpeg(2, 75), fakeJpeg(3, 60)];
   const mp4 = encodeMjpegMp4(frames, { width: 64, height: 32, fps: 15 });

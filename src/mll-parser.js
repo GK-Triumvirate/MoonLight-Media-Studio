@@ -2,7 +2,8 @@
 // Evaluates `defineControls()` and `placeLights()` with MoonLight's fixed-point integer math
 // without using `eval` or `Function`, and computes exact LED coordinates and bounding dimensions.
 
-const MAX_STEPS = 500_000;
+const MAX_STEPS = 5_000_000;
+const MAX_CALL_DEPTH = 256;
 const MAX_LIGHTS = 65_536;
 const TYPE_KEYWORDS = new Set(["void", "int", "byte", "bool", "float", "fixed", "string", "uint8_t", "uint16_t", "int32_t"]);
 
@@ -518,9 +519,13 @@ export function evaluateMll(source, overrides = {}) {
 
   const fieldValues = new Map();
   const fieldTypes = new Map();
+  const fieldComments = new Map();
   const controls = [];
   const lights = [];
+  const gaps = [];
+  let slotIndex = 0;
   let steps = 0;
+  let callDepth = 0;
 
   const tick = () => {
     steps++;
@@ -549,7 +554,6 @@ export function evaluateMll(source, overrides = {}) {
   }
 
   function evalExpr(node, scopes) {
-    tick();
     if (!node) return 0;
     switch (node.kind) {
       case "literal":
@@ -615,8 +619,10 @@ export function evaluateMll(source, overrides = {}) {
         if (fnName === "addControl") {
           const label = String(evalExpr(node.args[0], scopes));
           const fieldName = node.args[1]?.kind === "ident" ? node.args[1].name : label;
-          const min = Number(evalExpr(node.args[2], scopes)) || 0;
-          const max = Number(evalExpr(node.args[3], scopes)) || 255;
+          const rawMin = Number(evalExpr(node.args[2], scopes));
+          const rawMax = Number(evalExpr(node.args[3], scopes));
+          const min = Number.isFinite(rawMin) ? rawMin : 0;
+          const max = Number.isFinite(rawMax) ? rawMax : 255;
           const curVal = Number(fieldValues.get(fieldName) ?? min);
           controls.push({
             kind: "range",
@@ -626,7 +632,7 @@ export function evaluateMll(source, overrides = {}) {
             max,
             defaultValue: curVal,
             value: curVal,
-            description: lineComments.get(node.line) || "",
+            description: lineComments.get(node.line) || fieldComments.get(fieldName) || "",
           });
           return 0;
         }
@@ -645,20 +651,22 @@ export function evaluateMll(source, overrides = {}) {
             max: Math.max(0, options.length - 1),
             defaultValue: curVal,
             value: curVal,
-            description: lineComments.get(node.line) || "",
+            description: lineComments.get(node.line) || fieldComments.get(fieldName) || "",
           });
           return 0;
         }
 
         const evalArgs = node.args.map((a) => evalExpr(a, scopes));
-        if (fnName === "addLight") {
-          if (lights.length >= MAX_LIGHTS) {
+        if (fnName === "addLight" || fnName === "addGap") {
+          if (slotIndex >= MAX_LIGHTS) {
             throw new Error(`Layout exceeded ${MAX_LIGHTS} lights`);
           }
           const x = Math.round(Number(evalArgs[0]) || 0);
           const y = Math.round(Number(evalArgs[1]) || 0);
           const z = Math.round(Number(evalArgs[2]) || 0);
-          lights.push({ x, y, z, index: lights.length });
+          const entry = { x, y, z, index: slotIndex++ };
+          if (fnName === "addGap") gaps.push(entry);
+          else lights.push(entry);
           return 0;
         }
         if (fnName === "turn") return mlTurn(evalArgs[0]);
@@ -749,6 +757,10 @@ export function evaluateMll(source, overrides = {}) {
   }
 
   function callMethod(method, args = []) {
+    if (callDepth >= MAX_CALL_DEPTH) {
+      throw new Error("Layout script exceeded recursion limit");
+    }
+    callDepth++;
     const scope = new Map();
     method.params.forEach((p, idx) => scope.set(p, args[idx] ?? 0));
     try {
@@ -756,6 +768,8 @@ export function evaluateMll(source, overrides = {}) {
     } catch (err) {
       if (err instanceof ReturnSignal) return err.value;
       throw err;
+    } finally {
+      callDepth--;
     }
     return 0;
   }
@@ -763,6 +777,7 @@ export function evaluateMll(source, overrides = {}) {
   // 1. Initialize fields with defaults
   for (const f of program.fields) {
     fieldTypes.set(f.name, f.type);
+    if (lineComments.has(f.line)) fieldComments.set(f.name, lineComments.get(f.line));
     const val = f.init ? evalExpr(f.init, []) : 0;
     fieldValues.set(f.name, val);
   }
@@ -799,7 +814,7 @@ export function evaluateMll(source, overrides = {}) {
   }
   callMethod(program.methods.get("placeLights"), []);
 
-  if (lights.length === 0) {
+  if (lights.length === 0 && gaps.length === 0) {
     throw new Error("placeLights() emitted 0 lights");
   }
 
@@ -807,21 +822,23 @@ export function evaluateMll(source, overrides = {}) {
   let minY = Infinity, maxY = -Infinity;
   let minZ = Infinity, maxZ = -Infinity;
 
-  for (const p of lights) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-    if (p.z < minZ) minZ = p.z;
-    if (p.z > maxZ) maxZ = p.z;
+  // Both lights and gaps occupy physical positions and count toward the bounding box (matching MoonLight Layer.cpp).
+  for (const list of [lights, gaps]) {
+    for (const p of list) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+    }
   }
 
   const width = Math.max(1, maxX - minX + 1);
   const height = Math.max(1, maxY - minY + 1);
   const depth = Math.max(1, maxZ - minZ + 1);
 
-  // Normalize coordinates into [0..width-1] x [0..height-1]
-  const normalizedLights = lights.map((p) => ({
+  const normalize = (p) => ({
     x: p.x - minX,
     y: p.y - minY,
     z: p.z - minZ,
@@ -829,7 +846,11 @@ export function evaluateMll(source, overrides = {}) {
     rawY: p.y,
     rawZ: p.z,
     index: p.index,
-  }));
+  });
+
+  // Normalize coordinates into [0..width-1] x [0..height-1]
+  const normalizedLights = lights.map(normalize);
+  const normalizedGaps = gaps.map(normalize);
 
   return {
     className: program.className,
@@ -838,8 +859,11 @@ export function evaluateMll(source, overrides = {}) {
     height,
     depth,
     lightCount: normalizedLights.length,
+    gapCount: normalizedGaps.length,
+    totalSlots: normalizedLights.length + normalizedGaps.length,
     bounds: { minX, maxX, minY, maxY, minZ, maxZ },
     controls,
     lights: normalizedLights,
+    gaps: normalizedGaps,
   };
 }

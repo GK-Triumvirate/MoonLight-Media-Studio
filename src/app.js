@@ -59,6 +59,8 @@ const state = {
 // Offscreen canvas holding the exact WxH processed LED frame
 const frameCanvas = document.createElement("canvas");
 const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
+const mllCanvas = document.createElement("canvas");
+const mllCtx = mllCanvas.getContext("2d");
 
 // DOM refs
 const $ = (id) => document.getElementById(id);
@@ -186,7 +188,8 @@ function updateSpecReadouts() {
     const p = PANEL_PRESETS.find((x) => x.id === state.activePresetId);
     targetName = p ? p.name : "Panel";
   } else if (state.sizeMode === "mll" && state.mllResult) {
-    targetName = `${state.mllResult.className} (${state.mllResult.lightCount} LEDs)`;
+    const gapNote = state.mllResult.gapCount > 0 ? `, ${state.mllResult.gapCount.toLocaleString()} gaps` : "";
+    targetName = `${state.mllResult.className} (${state.mllResult.lightCount.toLocaleString()} LEDs${gapNote})`;
   }
   els.stageBadge.textContent = `${state.width}×${state.height} · ${targetName}`;
 
@@ -277,7 +280,8 @@ function reparseMll(rebuildControls = true) {
     const res = evaluateMll(state.mllSource, state.mllOverrides);
     state.mllResult = res;
     els.mllSummary.className = "mll-summary";
-    els.mllSummary.textContent = `${res.className} · ${res.width}×${res.height} grid · ${res.lightCount.toLocaleString()} LEDs`;
+    const gapText = res.gapCount > 0 ? ` · ${res.gapCount.toLocaleString()} gaps` : "";
+    els.mllSummary.textContent = `${res.className} · ${res.width}×${res.height} grid · ${res.lightCount.toLocaleString()} LEDs${gapText}`;
 
     if (state.sizeMode === "mll") {
       state.width = Math.min(512, Math.max(1, res.width));
@@ -501,22 +505,94 @@ function drawPreviewStage() {
   const imgData = frameCtx.getImageData(0, 0, w, h).data;
 
   if (state.viewMode === "mll" && state.mllResult) {
-    const { lights, width: lw, height: lh } = state.mllResult;
+    const { lights, gaps = [], width: lw, height: lh } = state.mllResult;
     const pad = 16;
     const cell = Math.min((dispW - pad * 2) / lw, (dispH - pad * 2) / lh);
     const ox = (dispW - lw * cell) / 2;
     const oy = (dispH - lh * cell) / 2;
-    const radius = Math.max(1.5, Math.min(8, cell * 0.42));
+    const drawW = lw * cell;
+    const drawH = lh * cell;
 
     // Faint bounding outline
     previewCtx.strokeStyle = "rgba(255,255,255,0.08)";
     previewCtx.lineWidth = 1;
-    previewCtx.strokeRect(ox - 2, oy - 2, lw * cell + 4, lh * cell + 4);
+    previewCtx.strokeRect(ox - 2, oy - 2, drawW + 4, drawH + 4);
 
+    if (cell < 4 || lights.length > 2048) {
+      // High-density fast path (e.g. 128x128 round HUB75): blit an ImageData mask at 60fps
+      if (mllCanvas.width !== lw || mllCanvas.height !== lh) {
+        mllCanvas.width = lw;
+        mllCanvas.height = lh;
+      }
+      const out = mllCtx.createImageData(lw, lh);
+      const od = out.data;
+      // Dark background
+      for (let i = 0; i < od.length; i += 4) {
+        od[i] = 4;
+        od[i + 1] = 5;
+        od[i + 2] = 7;
+        od[i + 3] = 255;
+      }
+      // Subtle dark socket tint for addGap() slots so masked bezels remain legible
+      for (let i = 0; i < gaps.length; i++) {
+        const g = gaps[i];
+        const oIdx = (g.y * lw + g.x) * 4;
+        od[oIdx] = 11;
+        od[oIdx + 1] = 14;
+        od[oIdx + 2] = 20;
+      }
+      // Lit LEDs
+      const exactX = lw === w;
+      const exactY = lh === h;
+      const denomX = Math.max(1, lw - 1);
+      const denomY = Math.max(1, lh - 1);
+      for (let i = 0; i < lights.length; i++) {
+        const p = lights[i];
+        const sx = exactX ? p.x : Math.min(w - 1, Math.round((p.x / denomX) * (w - 1)));
+        const sy = exactY ? p.y : Math.min(h - 1, Math.round((p.y / denomY) * (h - 1)));
+        const sIdx = (sy * w + sx) * 4;
+        const oIdx = (p.y * lw + p.x) * 4;
+        od[oIdx] = imgData[sIdx];
+        od[oIdx + 1] = imgData[sIdx + 1];
+        od[oIdx + 2] = imgData[sIdx + 2];
+      }
+      mllCtx.putImageData(out, 0, 0);
+      previewCtx.imageSmoothingEnabled = false;
+      previewCtx.drawImage(mllCanvas, ox, oy, drawW, drawH);
+
+      // Subtle LED pitch grid overlay
+      const step = Math.max(2, Math.round(cell));
+      previewCtx.fillStyle = "rgba(0,0,0,0.22)";
+      for (let y = oy; y < oy + drawH; y += step) {
+        previewCtx.fillRect(ox, y, drawW, 1);
+      }
+      for (let x = ox; x < ox + drawW; x += step) {
+        previewCtx.fillRect(x, oy, 1, drawH);
+      }
+      return;
+    }
+
+    const radius = Math.max(1.5, Math.min(8, cell * 0.42));
+    if (gaps.length > 0) {
+      previewCtx.fillStyle = "rgba(255,255,255,0.06)";
+      for (let i = 0; i < gaps.length; i++) {
+        const g = gaps[i];
+        const cx = ox + (g.x + 0.5) * cell;
+        const cy = oy + (g.y + 0.5) * cell;
+        previewCtx.beginPath();
+        previewCtx.arc(cx, cy, radius * 0.75, 0, Math.PI * 2);
+        previewCtx.fill();
+      }
+    }
+
+    const exactX = lw === w;
+    const exactY = lh === h;
+    const denomX = Math.max(1, lw - 1);
+    const denomY = Math.max(1, lh - 1);
     for (let i = 0; i < lights.length; i++) {
       const p = lights[i];
-      const sx = Math.min(w - 1, Math.floor((p.x / Math.max(1, lw - 1)) * (w - 1)));
-      const sy = Math.min(h - 1, Math.floor((p.y / Math.max(1, lh - 1)) * (h - 1)));
+      const sx = exactX ? p.x : Math.min(w - 1, Math.round((p.x / denomX) * (w - 1)));
+      const sy = exactY ? p.y : Math.min(h - 1, Math.round((p.y / denomY) * (h - 1)));
       const idx = (sy * w + sx) * 4;
       const r = imgData[idx];
       const g = imgData[idx + 1];
@@ -758,10 +834,16 @@ function wireEvents() {
 
   // File pickers & drag-and-drop
   els.browseMediaBtn.addEventListener("click", () => els.mediaFileInput.click());
-  els.mediaFileInput.addEventListener("change", (e) => handleIncomingFile(e.target.files?.[0]));
+  els.mediaFileInput.addEventListener("change", (e) => {
+    handleIncomingFile(e.target.files?.[0]);
+    e.target.value = "";
+  });
 
   els.browseMllBtn.addEventListener("click", () => els.mllFileInput.click());
-  els.mllFileInput.addEventListener("change", (e) => handleIncomingFile(e.target.files?.[0]));
+  els.mllFileInput.addEventListener("change", (e) => {
+    handleIncomingFile(e.target.files?.[0]);
+    e.target.value = "";
+  });
 
   for (const dropEl of [els.sourceStrip, els.stageBezel]) {
     dropEl.addEventListener("dragover", (e) => {
