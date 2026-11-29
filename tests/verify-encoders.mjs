@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
 import { evaluateMll } from "../src/mll-parser.js";
-import { MLL_PRESETS } from "../src/mll-presets.js";
+import { PANEL_PRESETS, MLL_PRESETS } from "../src/mll-presets.js";
 import { encodeMjpegMp4 } from "../src/encoders/mp4-encoder.js";
 import { encodeMjpegAvi } from "../src/encoders/avi-encoder.js";
 import { encodeAnimatedGif } from "../src/encoders/gif-encoder.js";
@@ -22,6 +22,14 @@ function fakeJpeg(seed, payloadLen = 64) {
   out[out.length - 1] = 0xd9;
   return out;
 }
+
+test("all panel presets default to ESP32 board-native formats", () => {
+  const boardFormats = new Set(["avi", "mjpeg", "gif"]);
+  assert.ok(PANEL_PRESETS.length >= 6);
+  for (const preset of PANEL_PRESETS) {
+    assert.ok(boardFormats.has(preset.format), `${preset.id} uses board-native format (${preset.format})`);
+  }
+});
 
 test("evaluates all built-in .mll presets and honors control overrides", () => {
   for (const preset of MLL_PRESETS) {
@@ -221,8 +229,8 @@ test("PPM and raw MJPEG encoders + uploader path formatting", () => {
   assert.equal(raw[0], 0xff);
   assert.equal(raw[1], 0xd8);
 
-  const p1 = buildTargetPath("flash", "mp4", "my clip!");
-  assert.equal(p1.fullPath, "/videos/my_clip_.mp4");
+  const p1 = buildTargetPath("flash", "avi", "my clip!");
+  assert.equal(p1.fullPath, "/videos/my_clip_.avi");
   const p2 = buildTargetPath("sd", "gif", "plasma.gif");
   assert.equal(p2.fullPath, "/sd/gifs/plasma.gif");
   assert.ok(buildCurlCommand("192.168.1.50", p2.fullPath, p2.filename).includes("http://192.168.1.50/api/file"));

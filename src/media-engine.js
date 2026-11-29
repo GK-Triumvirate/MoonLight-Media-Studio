@@ -426,7 +426,7 @@ export async function extractProcessedFrames(source, opts, onProgress) {
  */
 export async function encodeMedia(source, opts, onProgress) {
   const {
-    format = "mp4",
+    format = "avi",
     storage = "flash",
     autoFit = true,
     jpegQuality = 0.72,

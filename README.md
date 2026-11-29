@@ -9,10 +9,10 @@ Standalone, zero-dependency browser tool for converting, resizing, color-grading
 - **Resize to LED Panel Presets or Custom Dimensions:** MatrixPortal S3 (`128×128`), Waveshare RGB Matrix Hub (`128×128`), Generic ESP32-S3 (`64×64`), HUB75 (`64×32`, `128×64`, `32×32`, `16×16`), or any custom `W × H`.
 - **Custom `.mll` (MoonLive Layout) Support:** Drop or edit any MoonLight `.mll` layout script (or pick built-in templates like `backlight.mll`, `sixteen-rings.mll`, `ring.mll`, `rose.mll`, `se16.mll`, `lightcrafter16.mll`, `grid.mll`). Automatically evaluates `defineControls()` and `placeLights()` in a sandboxed pure-JS interpreter, exposes live layout sliders, sizes output to the exact layout bounding box, and renders a **physical LED layout preview**.
 - **Hardware-Ready Pure-Browser Encoders (100% client-side):**
-  - **Faststart MJPEG `.mp4`** (`moov` before `mdat`, `jpeg` track) — plays directly on ESP32 silicon ROM TJpgDec (`VideoDemux`).
-  - **RIFF MJPEG `.avi`** (`vids`/`MJPG`) — plays on ESP32 and Host.
-  - **Animated GIF89a (`.gif`)** — median-cut quantizer, optional Floyd-Steinberg dithering, streaming LZW compatible with MoonLight's 18 KB `GifDecoder`.
-  - **Raw `.mjpeg`** and **Lossless P6 `.ppm`** — supported natively by `VideoDemux`.
+  - **RIFF MJPEG `.avi`** (`vids`/`MJPG`, default) — plays directly on ESP32 boards (`VideoDemux` + ROM TJpgDec) and Host.
+  - **Raw `.mjpeg`** — compact MJPEG stream with minimal container overhead, plays directly on ESP32 boards and Host.
+  - **Animated GIF89a (`.gif`)** — median-cut quantizer, optional Floyd-Steinberg dithering, streaming LZW compatible with MoonLight's 18 KB `GifDecoder` on all boards.
+  - **Faststart MJPEG `.mp4`** (Host / Computer only via ffmpeg) and **Lossless P6 `.ppm`** (test fixture).
 - **Auto-Fit Under 256 KB LittleFS Cap:** Automatically tunes JPEG quality / GIF palette / frame cadence to fit under MoonLight's 256 KB internal flash upload limit, or switch to **SD Card (`/sd/`)** mode for larger clips.
 - **Direct MoonLight Board Uploader:** Uploads via `POST /api/dir` and `POST /api/file`, or generates a copy-ready `curl` command.
 

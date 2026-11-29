@@ -24,7 +24,7 @@
       </div>
     </div>
     <div class="topbar-meta">
-      <div id="topbar-spec" class="spec-readout">128×128 · 15 fps · MP4 · Flash ≤256 KB</div>
+      <div id="topbar-spec" class="spec-readout">128×128 · 15 fps · AVI · Flash ≤256 KB</div>
       <nav class="topbar-links" aria-label="Related links">
         <a href="https://gk-triumvirate.github.io/MoonLight/install/" target="_blank" rel="noopener">Web Installer</a>
         <a href="https://github.com/GK-Triumvirate/MoonLight" target="_blank" rel="noopener">MoonLight Fork</a>
@@ -93,7 +93,7 @@
           <div id="budget-fill" class="budget-fill"></div>
         </div>
         <div class="export-meta">
-          <span id="compat-badge" class="compat-tag">ESP32 ROM TJpgDec Ready (Faststart MJPEG MP4)</span>
+          <span id="compat-badge" class="compat-tag">ESP32 ROM TJpgDec Ready (RIFF MJPEG AVI)</span>
           <span id="encode-status">Ready — runs 100% locally in your browser</span>
         </div>
         <div class="export-actions">
@@ -194,11 +194,11 @@
             <div class="field">
               <label for="output-format">Container / Codec</label>
               <select id="output-format">
-                <option value="mp4">MJPEG .mp4 (ESP32 Faststart)</option>
-                <option value="avi">MJPEG .avi (RIFF)</option>
-                <option value="gif">Animated .gif (GIF89a)</option>
-                <option value="mjpeg">Raw .mjpeg Stream</option>
-                <option value="ppm">Binary P6 .ppm (Lossless)</option>
+                <option value="avi" selected>MJPEG .avi (RIFF — ESP32 Default)</option>
+                <option value="mjpeg">Raw .mjpeg Stream (ESP32 Compact)</option>
+                <option value="gif">Animated .gif (GIF89a — All Boards)</option>
+                <option value="mp4">MJPEG .mp4 (Host / Computer Only)</option>
+                <option value="ppm">Binary P6 .ppm (Lossless Fixture)</option>
               </select>
             </div>
             <div class="field">
@@ -350,12 +350,12 @@
 
           <div class="field">
             <label for="upload-filename">Destination Filename</label>
-            <input id="upload-filename" type="text" value="synthwave_128x128.mp4" />
+            <input id="upload-filename" type="text" value="synthwave_128x128.avi" />
           </div>
 
           <div class="mll-summary">
             <span>Target Path</span>
-            <span id="upload-target-path">/videos/synthwave_128x128.mp4</span>
+            <span id="upload-target-path">/videos/synthwave_128x128.avi</span>
           </div>
 
           <button id="upload-btn" class="btn btn-primary" type="button">Upload to MoonLight Board</button>

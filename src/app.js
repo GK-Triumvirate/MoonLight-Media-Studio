@@ -32,7 +32,7 @@ const state = {
   mllPresetId: MLL_PRESETS[1].id,
   mllOverrides: {},
   mllResult: null,
-  format: "mp4",
+  format: "avi",
   storage: "flash",
   autoFit: true,
   fit: "contain",
@@ -194,14 +194,15 @@ function updateSpecReadouts() {
   els.stageBadge.textContent = `${state.width}×${state.height} · ${targetName}`;
 
   const compatMap = {
-    mp4: "ESP32 ROM TJpgDec Ready (Faststart MJPEG MP4)",
     avi: "ESP32 ROM TJpgDec Ready (RIFF MJPEG AVI)",
-    gif: "MoonLight 18 KB Streaming GifDecoder Ready (GIF89a)",
     mjpeg: "ESP32 ROM TJpgDec Ready (Raw MJPEG Stream)",
-    ppm: "Pure-core VideoDemux Ready (Lossless P6 PPM)",
+    gif: "MoonLight 18 KB Streaming GifDecoder Ready (GIF89a)",
+    mp4: "Host / Computer Only (ffmpeg) — use .avi, .mjpeg, or .gif on ESP32 boards",
+    ppm: "Lossless P6 PPM Fixture — not scanned on ESP32 boards",
   };
+  const boardNative = ["avi", "mjpeg", "gif"].includes(state.format);
   els.compatBadge.textContent = compatMap[state.format] || "MoonLight Ready";
-  els.compatBadge.className = "compat-tag";
+  els.compatBadge.className = boardNative ? "compat-tag" : "compat-tag warn";
 
   els.jpegOpts.classList.toggle("hidden", !["mp4", "avi", "mjpeg"].includes(state.format));
   els.gifOpts.classList.toggle("hidden", state.format !== "gif");

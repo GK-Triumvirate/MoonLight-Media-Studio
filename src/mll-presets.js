@@ -9,7 +9,7 @@ export const PANEL_PRESETS = [
     width: 128,
     height: 128,
     fps: 15,
-    format: "mp4",
+    format: "avi",
     storage: "flash",
   },
   {
@@ -19,7 +19,7 @@ export const PANEL_PRESETS = [
     width: 128,
     height: 128,
     fps: 20,
-    format: "mp4",
+    format: "avi",
     storage: "flash",
   },
   {
@@ -29,7 +29,7 @@ export const PANEL_PRESETS = [
     width: 64,
     height: 64,
     fps: 15,
-    format: "mp4",
+    format: "avi",
     storage: "flash",
   },
   {
@@ -39,7 +39,7 @@ export const PANEL_PRESETS = [
     width: 64,
     height: 32,
     fps: 20,
-    format: "mp4",
+    format: "avi",
     storage: "flash",
   },
   {
@@ -49,7 +49,7 @@ export const PANEL_PRESETS = [
     width: 128,
     height: 64,
     fps: 15,
-    format: "mp4",
+    format: "avi",
     storage: "flash",
   },
   {
@@ -79,7 +79,7 @@ export const PANEL_PRESETS = [
     width: 256,
     height: 128,
     fps: 20,
-    format: "mp4",
+    format: "avi",
     storage: "sd",
   },
 ];
