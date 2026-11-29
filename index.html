@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MoonLight Media Studio — GIF &amp; Video Converter for LED Panels and .mll Layouts</title>
+  <meta name="description" content="Pure browser GIF and MJPEG video converter, resizer, .mll MoonLive layout previewer, 256 KB LittleFS auto-fitter, and LAN uploader for MoonLight ESP32 and HUB75 LED boards." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span></span><span></span><span></span>
+        <span></span><span></span><span></span>
+        <span></span><span></span><span></span>
+      </div>
+      <div>
+        <h1>MoonLight Media Studio</h1>
+        <div class="brand-sub">Standalone GIF &amp; MJPEG converter, .mll layout resizer, and board uploader</div>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <div id="topbar-spec" class="spec-readout">128×128 · 15 fps · MP4 · Flash ≤256 KB</div>
+      <nav class="topbar-links" aria-label="Related links">
+        <a href="https://gk-triumvirate.github.io/MoonLight/install/" target="_blank" rel="noopener">Web Installer</a>
+        <a href="https://github.com/GK-Triumvirate/MoonLight" target="_blank" rel="noopener">MoonLight Fork</a>
+        <a href="https://github.com/GK-Triumvirate/MoonLight-Media-Studio" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- Left Column: Source, Live LED / .mll Preview, Export & Size Budget -->
+    <section class="stage-col" aria-label="Media preview and export">
+      <div id="source-strip" class="source-strip">
+        <div class="source-left">
+          <input id="media-file-input" type="file" accept="video/*,image/gif,image/png,image/jpeg,image/webp,image/bmp,.mp4,.webm,.mov,.gif,.mll" class="hidden" />
+          <button id="browse-media-btn" class="btn btn-primary btn-sm" type="button">Open Video / GIF</button>
+          <div class="source-info">
+            <div id="source-name" class="source-name">demo_synthwave_sunset.mp4</div>
+            <div id="source-details" class="source-details">128×128 · 2.4s · procedural test clip</div>
+          </div>
+        </div>
+        <div class="demo-pills">
+          <span class="demo-label">Demo:</span>
+          <button class="chip" data-demo="synthwave" type="button">Synthwave</button>
+          <button class="chip" data-demo="plasma" type="button">Plasma</button>
+          <button class="chip" data-demo="tunnel" type="button">Tunnel</button>
+        </div>
+      </div>
+
+      <div class="panel preview-panel">
+        <div class="preview-header">
+          <div class="segmented" role="tablist" aria-label="Preview mode">
+            <button id="view-led" class="active" data-view="led" type="button">LED Matrix</button>
+            <button id="view-mll" data-view="mll" type="button">.mll Physical LEDs</button>
+            <button id="view-flat" data-view="flat" type="button">Flat Pixels</button>
+          </div>
+          <label class="checkbox-row" style="font-size:12px;">
+            <input id="corner-markers" type="checkbox" />
+            R/G/B/W corner markers
+          </label>
+        </div>
+
+        <div id="stage-bezel" class="stage-bezel">
+          <canvas id="preview-canvas" width="384" height="384"></canvas>
+          <div id="stage-badge" class="stage-badge">128×128 · MatrixPortal S3</div>
+        </div>
+
+        <div class="transport">
+          <button id="play-toggle-btn" class="btn btn-sm" type="button">Pause</button>
+          <div class="scrubber-wrap">
+            <input id="time-scrubber" type="range" min="0" max="2.4" step="0.02" value="0" aria-label="Playback position" />
+            <div class="time-row">
+              <span id="time-current">0.00s</span>
+              <span id="time-trim">Trim: 0.00s – 2.40s</span>
+              <span id="time-total">2.40s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel export-panel">
+        <div class="budget-header">
+          <span class="budget-title">Output &amp; ESP32 Storage Budget</span>
+          <span id="budget-nums" class="budget-nums">Not converted yet · Cap: 256 KB LittleFS</span>
+        </div>
+        <div class="budget-bar">
+          <div id="budget-fill" class="budget-fill"></div>
+        </div>
+        <div class="export-meta">
+          <span id="compat-badge" class="compat-tag">ESP32 ROM TJpgDec Ready (Faststart MJPEG MP4)</span>
+          <span id="encode-status">Ready — runs 100% locally in your browser</span>
+        </div>
+        <div class="export-actions">
+          <button id="convert-btn" class="btn btn-primary" type="button">Convert &amp; Optimize</button>
+          <button id="download-btn" class="btn btn-ok" type="button" disabled>Download File</button>
+          <button id="jump-upload-btn" class="btn" type="button">Upload to Board &rarr;</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Inspector Tabs -->
+    <aside class="panel inspector" aria-label="Conversion settings">
+      <div class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="layout" type="button" role="tab" aria-selected="true">Layout &amp; Size</button>
+        <button class="tab-btn" data-tab="encode" type="button" role="tab" aria-selected="false">Encode &amp; Grade</button>
+        <button class="tab-btn" data-tab="upload" type="button" role="tab" aria-selected="false">Upload to Board</button>
+      </div>
+
+      <!-- TAB 1: Layout & Size -->
+      <div id="tab-layout" class="tab-pane active" role="tabpanel">
+        <div>
+          <p class="section-label">Target Sizing Mode</p>
+          <div class="segmented" style="width:100%; display:grid; grid-template-columns:repeat(3,1fr);">
+            <button id="mode-panel" class="active" data-size-mode="panel" type="button">Panel Presets</button>
+            <button id="mode-custom" data-size-mode="custom" type="button">Custom W×H</button>
+            <button id="mode-mll" data-size-mode="mll" type="button">Custom .mll</button>
+          </div>
+        </div>
+
+        <!-- Panel Presets -->
+        <div id="panel-mode-box" class="field-group">
+          <p class="section-label">MoonLight Hardware &amp; HUB75 Presets</p>
+          <div id="preset-list" class="preset-list"></div>
+        </div>
+
+        <!-- Custom WxH -->
+        <div id="custom-mode-box" class="field-group hidden">
+          <p class="section-label">Custom Matrix Dimensions</p>
+          <div class="row-2">
+            <div class="field">
+              <label for="custom-width">Width (px)</label>
+              <input id="custom-width" type="number" min="1" max="512" value="128" />
+            </div>
+            <div class="field">
+              <label for="custom-height">Height (px)</label>
+              <input id="custom-height" type="number" min="1" max="512" value="128" />
+            </div>
+          </div>
+          <div class="chip-row" aria-label="Quick resolutions">
+            <button class="chip" data-size="16x16" type="button">16×16</button>
+            <button class="chip" data-size="32x16" type="button">32×16</button>
+            <button class="chip" data-size="32x32" type="button">32×32</button>
+            <button class="chip" data-size="64x32" type="button">64×32</button>
+            <button class="chip" data-size="64x64" type="button">64×64</button>
+            <button class="chip" data-size="128x64" type="button">128×64</button>
+            <button class="chip" data-size="128x128" type="button">128×128</button>
+            <button class="chip" data-size="256x128" type="button">256×128</button>
+          </div>
+        </div>
+
+        <!-- Custom .mll Layout -->
+        <div id="mll-mode-box" class="field-group hidden">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <p class="section-label" style="margin:0;">MoonLive Layout (.mll)</p>
+            <div>
+              <input id="mll-file-input" type="file" accept=".mll,.txt" class="hidden" />
+              <button id="browse-mll-btn" class="btn btn-sm" type="button">Load .mll File</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="mll-preset-select">Built-in MoonLight .mll Templates</label>
+            <select id="mll-preset-select"></select>
+          </div>
+
+          <div id="mll-summary" class="mll-summary">GridLayout · 32×32 · 1,024 LEDs</div>
+
+          <div id="mll-controls-wrap">
+            <p class="section-label">Layout Controls (from defineControls)</p>
+            <div id="mll-controls" class="mll-controls-grid"></div>
+          </div>
+
+          <div class="field">
+            <label for="mll-source">
+              <span>.mll Source Script (editable)</span>
+              <span class="val">Live evaluator</span>
+            </label>
+            <textarea id="mll-source" class="code-editor" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Encode & Grade -->
+      <div id="tab-encode" class="tab-pane" role="tabpanel">
+        <div class="field-group">
+          <p class="section-label">Output Format &amp; Storage</p>
+          <div class="row-2">
+            <div class="field">
+              <label for="output-format">Container / Codec</label>
+              <select id="output-format">
+                <option value="mp4">MJPEG .mp4 (ESP32 Faststart)</option>
+                <option value="avi">MJPEG .avi (RIFF)</option>
+                <option value="gif">Animated .gif (GIF89a)</option>
+                <option value="mjpeg">Raw .mjpeg Stream</option>
+                <option value="ppm">Binary P6 .ppm (Lossless)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="storage-target">Board Storage</label>
+              <select id="storage-target">
+                <option value="flash">LittleFS Flash (≤256 KB)</option>
+                <option value="sd">SD Card (/sd/, Unlimited)</option>
+              </select>
+            </div>
+          </div>
+          <label class="checkbox-row">
+            <input id="auto-fit" type="checkbox" checked />
+            Auto-fit under 256 KB LittleFS flash upload limit
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-group">
+          <p class="section-label">Framing &amp; Scaling</p>
+          <div class="row-2">
+            <div class="field">
+              <label for="fit-mode">Aspect Fit</label>
+              <select id="fit-mode">
+                <option value="contain">Contain (Pad Black)</option>
+                <option value="cover">Cover (Crop to Fill)</option>
+                <option value="stretch">Stretch to Grid</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="zoom-range">Zoom <span id="zoom-val" class="val">100%</span></label>
+              <input id="zoom-range" type="range" min="100" max="300" step="5" value="100" />
+            </div>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="pan-x">Pan X <span id="pan-x-val" class="val">0%</span></label>
+              <input id="pan-x" type="range" min="-50" max="50" step="1" value="0" />
+            </div>
+            <div class="field">
+              <label for="pan-y">Pan Y <span id="pan-y-val" class="val">0%</span></label>
+              <input id="pan-y" type="range" min="-50" max="50" step="1" value="0" />
+            </div>
+          </div>
+          <label class="checkbox-row">
+            <input id="pixelated-scale" type="checkbox" />
+            Nearest-neighbor scaling (crisp pixel art)
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-group">
+          <p class="section-label">Timing &amp; Compression</p>
+          <div class="row-2">
+            <div class="field">
+              <label for="fps-range">Frame Rate <span id="fps-val" class="val">15 fps</span></label>
+              <input id="fps-range" type="range" min="1" max="30" step="1" value="15" />
+            </div>
+            <div class="field">
+              <label for="max-frames">Max Frames <span id="max-frames-val" class="val">60</span></label>
+              <input id="max-frames" type="range" min="1" max="300" step="1" value="60" />
+            </div>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="trim-start">Trim Start <span id="trim-start-val" class="val">0.0s</span></label>
+              <input id="trim-start" type="range" min="0" max="2.4" step="0.05" value="0" />
+            </div>
+            <div class="field">
+              <label for="trim-end">Trim End <span id="trim-end-val" class="val">2.4s</span></label>
+              <input id="trim-end" type="range" min="0.05" max="2.4" step="0.05" value="2.4" />
+            </div>
+          </div>
+
+          <div id="jpeg-opts" class="field">
+            <label for="jpeg-quality">JPEG Quality <span id="jpeg-quality-val" class="val">72%</span></label>
+            <input id="jpeg-quality" type="range" min="20" max="95" step="1" value="72" />
+          </div>
+
+          <div id="gif-opts" class="field-group hidden">
+            <div class="field">
+              <label for="gif-colors">GIF Palette Colors</label>
+              <select id="gif-colors">
+                <option value="256">256 colors (best quality)</option>
+                <option value="128" selected>128 colors (balanced)</option>
+                <option value="64">64 colors (compact)</option>
+                <option value="32">32 colors (ultra-small)</option>
+              </select>
+            </div>
+            <label class="checkbox-row">
+              <input id="gif-dither" type="checkbox" checked />
+              Floyd-Steinberg dithering
+            </label>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-group">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <p class="section-label" style="margin:0;">LED Color Grading</p>
+            <button id="reset-grade-btn" class="chip" type="button">Reset</button>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="grade-brightness">Brightness <span id="grade-brightness-val" class="val">100%</span></label>
+              <input id="grade-brightness" type="range" min="40" max="180" step="2" value="100" />
+            </div>
+            <div class="field">
+              <label for="grade-contrast">Contrast <span id="grade-contrast-val" class="val">100%</span></label>
+              <input id="grade-contrast" type="range" min="50" max="180" step="2" value="100" />
+            </div>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="grade-saturation">Saturation <span id="grade-saturation-val" class="val">110%</span></label>
+              <input id="grade-saturation" type="range" min="0" max="200" step="5" value="110" />
+            </div>
+            <div class="field">
+              <label for="grade-gamma">LED Gamma <span id="grade-gamma-val" class="val">1.00</span></label>
+              <input id="grade-gamma" type="range" min="0.5" max="2.4" step="0.05" value="1.0" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Upload to Board -->
+      <div id="tab-upload" class="tab-pane" role="tabpanel">
+        <div id="mixed-content-notice" class="notice warn hidden">
+          <strong>HTTPS Mixed-Content Notice:</strong> This page is served over <code>https://</code>, so browsers block direct <code>http://</code> uploads to LAN boards.
+          You can either:
+          <div style="margin-top:6px;">
+            1. Download the converted file and upload it via your board's Web UI File Manager, or<br />
+            2. Copy the <code>curl</code> upload command below, or<br />
+            3. Run this repo locally over HTTP (<code>python3 -m http.server 8080</code>) for 1-click browser uploads.
+          </div>
+        </div>
+
+        <div class="field-group">
+          <p class="section-label">MoonLight Board Connection</p>
+          <div class="field">
+            <label for="board-host">Board IP or mDNS Hostname</label>
+            <div style="display:flex; gap:8px;">
+              <input id="board-host" type="text" value="moonlight.local" placeholder="192.168.1.50 or moonlight.local" />
+              <button id="ping-board-btn" class="btn btn-sm" type="button">Test</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="upload-filename">Destination Filename</label>
+            <input id="upload-filename" type="text" value="synthwave_128x128.mp4" />
+          </div>
+
+          <div class="mll-summary">
+            <span>Target Path</span>
+            <span id="upload-target-path">/videos/synthwave_128x128.mp4</span>
+          </div>
+
+          <button id="upload-btn" class="btn btn-primary" type="button">Upload to MoonLight Board</button>
+
+          <div id="upload-progress-wrap" class="budget-bar hidden">
+            <div id="upload-progress-fill" class="budget-fill"></div>
+          </div>
+          <div id="upload-status" class="notice hidden"></div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="field-group">
+          <p class="section-label">CLI / Terminal Upload Command</p>
+          <div id="curl-command" class="code-box"></div>
+          <button id="copy-curl-btn" class="btn btn-sm" type="button">Copy curl Command</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
