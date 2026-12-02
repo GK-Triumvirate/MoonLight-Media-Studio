@@ -142,12 +142,18 @@ class Parser {
         }
         this.expect("{");
         while (this.peek().value !== "}" && this.peek().type !== "eof") {
+          const before = this.pos;
           this.parseMember(fields, methods);
+          if (this.pos === before) this.next();
         }
         this.match("}");
         this.match(";");
+      } else if (this.peek().value === "}") {
+        throw new Error(`Line ${this.peek().line}: unexpected '}'`);
       } else {
+        const before = this.pos;
         this.parseMember(fields, methods);
+        if (this.pos === before) this.next();
       }
     }
 
@@ -508,6 +514,146 @@ function mlDiv(a, b) {
 }
 
 /**
+ * Mirrors MoonLight's `LayoutPanels.h` PanelRecorder: tracks each panel's light span,
+ * inferred row length, row count, orthonormal basis (`plainRows`), and 2D bounds across
+ * both `addLight()` and `addGap()` slots separated by `nextPanel()`.
+ */
+class PanelRecorder {
+  constructor() {
+    this.panels = [];
+    this.hasMarkers = false;
+    this.curStart = 0;
+    this.curCount = 0;
+    this.ox = 0;
+    this.oy = 0;
+    this.oz = 0;
+    this.ux = 0;
+    this.uy = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.rowLen = 0;
+    this.alongOk = true;
+    this.stepOk = true;
+    this.downOk = false;
+    this.minX = Infinity;
+    this.maxX = -Infinity;
+    this.minY = Infinity;
+    this.maxY = -Infinity;
+  }
+
+  static unitStep(dx, dy) {
+    return (Math.abs(dx) === 1 && dy === 0) || (dx === 0 && Math.abs(dy) === 1);
+  }
+
+  recordSlot(idx, x, y, z) {
+    if (this.curCount === 0) {
+      this.curStart = idx;
+      this.ox = x;
+      this.oy = y;
+      this.oz = z;
+      this.rowLen = 0;
+      this.alongOk = true;
+      this.stepOk = true;
+      this.downOk = false;
+      this.minX = this.maxX = x;
+      this.minY = this.maxY = y;
+    } else {
+      if (x < this.minX) this.minX = x;
+      if (x > this.maxX) this.maxX = x;
+      if (y < this.minY) this.minY = y;
+      if (y > this.maxY) this.maxY = y;
+      if (this.curCount === 1) {
+        this.ux = x - this.ox;
+        this.uy = y - this.oy;
+        this.alongOk = z === this.oz && PanelRecorder.unitStep(this.ux, this.uy);
+        this.stepOk = this.alongOk;
+      } else if (this.alongOk) {
+        this.checkNextSlot(this.curCount, x, y, z);
+      }
+    }
+    this.curCount++;
+  }
+
+  isAt(x, y, z, col, row) {
+    return z === this.oz && x === this.ox + col * this.ux + row * this.vx && y === this.oy + col * this.uy + row * this.vy;
+  }
+
+  checkNextSlot(j, x, y, z) {
+    if (this.rowLen === 0) {
+      if (this.isAt(x, y, z, j, 0)) return;
+      this.rowLen = j <= 0xffff ? j : 0;
+      this.vx = x - this.ox;
+      this.vy = y - this.oy;
+      this.downOk = this.rowLen > 0 && z === this.oz && PanelRecorder.unitStep(this.vx, this.vy) && (this.ux * this.vx + this.uy * this.vy === 0);
+      if (!this.downOk) this.stepOk = false;
+      return;
+    }
+    if (!this.stepOk) return;
+    const col = j % this.rowLen;
+    const row = Math.trunc(j / this.rowLen);
+    if (!this.isAt(x, y, z, col, row)) this.stepOk = false;
+  }
+
+  nextPanel() {
+    if (this.curCount === 0) return;
+    this.hasMarkers = true;
+    this.closeCurrent();
+  }
+
+  finish() {
+    this.closeCurrent();
+    return { panels: this.panels, hasMarkers: this.hasMarkers };
+  }
+
+  closeCurrent() {
+    if (this.curCount === 0) return;
+    let rowLen = 0;
+    let rows = 0;
+    let plainRows = false;
+    if (this.alongOk) {
+      if (this.rowLen === 0) {
+        rowLen = this.curCount <= 0xffff ? this.curCount : 0;
+        rows = rowLen > 0 ? 1 : 0;
+        plainRows = this.stepOk && rowLen > 0;
+      } else if (this.curCount % this.rowLen === 0) {
+        rowLen = this.rowLen;
+        rows = Math.trunc(this.curCount / this.rowLen);
+        plainRows = this.stepOk && this.downOk && rows > 0;
+      }
+    }
+    this.panels.push({
+      start: this.curStart,
+      count: this.curCount,
+      rowLen,
+      rows,
+      plainRows,
+      minX: this.minX,
+      maxX: this.maxX,
+      minY: this.minY,
+      maxY: this.maxY,
+    });
+    this.curCount = 0;
+  }
+}
+
+function summarizePanels(panels, hasMarkers) {
+  if (!panels.length) return null;
+  const first = panels[0];
+  const uniform = panels.every((p) => p.rowLen === first.rowLen && p.rows === first.rows && p.count === first.count);
+  const allPlainRows = panels.every((p) => p.plainRows);
+  const scanRate = first.rows >= 8 && first.rows % 2 === 0 && [4, 8, 16, 32].includes(first.rows / 2) ? first.rows / 2 : null;
+  return {
+    count: panels.length,
+    hasMarkers,
+    cols: first.rowLen,
+    rows: first.rows,
+    uniform,
+    allPlainRows,
+    autoScanRate: uniform ? scanRate : null,
+  };
+}
+
+/**
  * Parse and evaluate a MoonLive `.mll` layout script.
  * @param {string} source - The `.mll` script text.
  * @param {Record<string, number>} [overrides={}] - Control overrides (key -> numeric value).
@@ -523,6 +669,7 @@ export function evaluateMll(source, overrides = {}) {
   const controls = [];
   const lights = [];
   const gaps = [];
+  const recorder = new PanelRecorder();
   let slotIndex = 0;
   let steps = 0;
   let callDepth = 0;
@@ -664,9 +811,15 @@ export function evaluateMll(source, overrides = {}) {
           const x = Math.round(Number(evalArgs[0]) || 0);
           const y = Math.round(Number(evalArgs[1]) || 0);
           const z = Math.round(Number(evalArgs[2]) || 0);
-          const entry = { x, y, z, index: slotIndex++ };
+          const idx = slotIndex++;
+          const entry = { x, y, z, index: idx };
+          recorder.recordSlot(idx, x, y, z);
           if (fnName === "addGap") gaps.push(entry);
           else lights.push(entry);
+          return 0;
+        }
+        if (fnName === "nextPanel") {
+          recorder.nextPanel();
           return 0;
         }
         if (fnName === "turn") return mlTurn(evalArgs[0]);
@@ -687,7 +840,7 @@ export function evaluateMll(source, overrides = {}) {
         if (program.methods.has(fnName)) {
           return callMethod(program.methods.get(fnName), evalArgs);
         }
-        return 0;
+        throw new Error(`Line ${node.line || "?"}: unknown function '${fnName}'`);
       }
       default:
         return 0;
@@ -818,6 +971,8 @@ export function evaluateMll(source, overrides = {}) {
     throw new Error("placeLights() emitted 0 lights");
   }
 
+  const { panels: rawPanels, hasMarkers } = recorder.finish();
+
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
   let minZ = Infinity, maxZ = -Infinity;
@@ -834,23 +989,44 @@ export function evaluateMll(source, overrides = {}) {
     }
   }
 
-  const width = Math.max(1, maxX - minX + 1);
-  const height = Math.max(1, maxY - minY + 1);
-  const depth = Math.max(1, maxZ - minZ + 1);
+  // MoonLight measures its wall from the origin (0..maxX, 0..maxY, 0..maxZ).
+  // Only shift when negative coordinates are present so the canvas stays valid and flag a warning.
+  const hasNegativeCoords = minX < 0 || minY < 0 || minZ < 0;
+  const shiftX = minX < 0 ? -minX : 0;
+  const shiftY = minY < 0 ? -minY : 0;
+  const shiftZ = minZ < 0 ? -minZ : 0;
+
+  const width = Math.max(1, maxX + shiftX + 1);
+  const height = Math.max(1, maxY + shiftY + 1);
+  const depth = Math.max(1, maxZ + shiftZ + 1);
 
   const normalize = (p) => ({
-    x: p.x - minX,
-    y: p.y - minY,
-    z: p.z - minZ,
+    x: p.x + shiftX,
+    y: p.y + shiftY,
+    z: p.z + shiftZ,
     rawX: p.x,
     rawY: p.y,
     rawZ: p.z,
     index: p.index,
   });
 
-  // Normalize coordinates into [0..width-1] x [0..height-1]
   const normalizedLights = lights.map(normalize);
   const normalizedGaps = gaps.map(normalize);
+  const panels = rawPanels.map((p) => ({
+    ...p,
+    minX: p.minX + shiftX,
+    maxX: p.maxX + shiftX,
+    minY: p.minY + shiftY,
+    maxY: p.maxY + shiftY,
+  }));
+  const panelSummary = summarizePanels(panels, hasMarkers);
+  const warnings = [];
+  if (hasNegativeCoords) {
+    warnings.push(`Negative coordinates (${minX}, ${minY}, ${minZ}) were shifted to 0 for preview; MoonLight expects coordinates >= 0.`);
+  }
+  if (panelSummary && !panelSummary.allPlainRows && hasMarkers) {
+    warnings.push("One or more panels are not plain-row grids; HUB75 requires plain-row panels.");
+  }
 
   return {
     className: program.className,
@@ -862,6 +1038,11 @@ export function evaluateMll(source, overrides = {}) {
     gapCount: normalizedGaps.length,
     totalSlots: normalizedLights.length + normalizedGaps.length,
     bounds: { minX, maxX, minY, maxY, minZ, maxZ },
+    hasNegativeCoords,
+    hasMarkers,
+    panels,
+    panelSummary,
+    warnings,
     controls,
     lights: normalizedLights,
     gaps: normalizedGaps,

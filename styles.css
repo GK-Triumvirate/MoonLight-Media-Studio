@@ -705,6 +705,12 @@ input[type="range"]::-moz-range-thumb {
   color: #fca5a5;
 }
 
+.mll-summary.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: var(--accent-soft);
+  color: #fde68a;
+}
+
 .mll-controls-grid {
   display: flex;
   flex-direction: column;

@@ -3,7 +3,13 @@
 import { evaluateMll } from "./mll-parser.js";
 import { PANEL_PRESETS, MLL_PRESETS } from "./mll-presets.js";
 import {
-  LITTLEFS_MAX_BYTES,
+  applyWallTransformToMll,
+  buildExportMask,
+  transformedDimensions,
+  wallShapeContains,
+} from "./wall-model.js";
+import {
+  MAX_JPEG_FRAME_BYTES,
   createDemoSource,
   encodeMedia,
   loadMediaFile,
@@ -11,10 +17,13 @@ import {
 } from "./media-engine.js";
 import {
   buildCurlCommand,
+  buildMllTargetPath,
   buildTargetPath,
   isMixedContentBlocked,
   normalizeBoardBase,
+  parseBoardState,
   pingMoonLightBoard,
+  uploadMllToMoonLight,
   uploadToMoonLight,
 } from "./uploader.js";
 
@@ -28,12 +37,19 @@ const state = {
   activePresetId: PANEL_PRESETS[0].id,
   width: 128,
   height: 128,
-  mllSource: MLL_PRESETS[1].source, // backlight.mll default when switching to .mll
-  mllPresetId: MLL_PRESETS[1].id,
+  wallShape: "rectangle", // "rectangle" | "circle" | "ellipse"
+  wallRotate: 0,          // 0 | 90 | 180 | 270
+  wallMirror: "none",     // "none" | "X" | "Y" | "XY"
+  bakeMask: true,
+  bakeTransform: false,
+  panelOverlay: true,
+  mllSource: MLL_PRESETS[0].source, // stacked128_round.mll
+  mllPresetId: MLL_PRESETS[0].id,
   mllOverrides: {},
   mllResult: null,
   format: "avi",
   storage: "flash",
+  flashBudget: 512 * 1024,
   autoFit: true,
   fit: "contain",
   zoom: 1,
@@ -53,7 +69,10 @@ const state = {
   saturation: 1.1,
   gamma: 1,
   lastExport: null,
+  exportEpoch: 0,
   converting: false,
+  filenameEdited: false,
+  detectedBoard: null,
 };
 
 // Offscreen canvas holding the exact WxH processed LED frame
@@ -79,6 +98,7 @@ const els = {
   timeCurrent: $("time-current"),
   timeTrim: $("time-trim"),
   timeTotal: $("time-total"),
+  panelOverlay: $("panel-overlay"),
   cornerMarkers: $("corner-markers"),
   budgetNums: $("budget-nums"),
   budgetFill: $("budget-fill"),
@@ -100,8 +120,15 @@ const els = {
   mllControls: $("mll-controls"),
   mllControlsWrap: $("mll-controls-wrap"),
   mllSource: $("mll-source"),
+  wallShape: $("wall-shape"),
+  wallRotate: $("wall-rotate"),
+  wallMirror: $("wall-mirror"),
+  bakeMask: $("bake-mask"),
+  bakeTransform: $("bake-transform"),
   outputFormat: $("output-format"),
   storageTarget: $("storage-target"),
+  flashBudgetWrap: $("flash-budget-wrap"),
+  flashBudget: $("flash-budget"),
   autoFit: $("auto-fit"),
   fitMode: $("fit-mode"),
   zoomRange: $("zoom-range"),
@@ -137,9 +164,15 @@ const els = {
   mixedContentNotice: $("mixed-content-notice"),
   boardHost: $("board-host"),
   pingBoardBtn: $("ping-board-btn"),
+  boardSyncBox: $("board-sync-box"),
+  boardSyncText: $("board-sync-text"),
+  applyBoardWallBtn: $("apply-board-wall-btn"),
+  boardStateJson: $("board-state-json"),
+  parseBoardJsonBtn: $("parse-board-json-btn"),
   uploadFilename: $("upload-filename"),
   uploadTargetPath: $("upload-target-path"),
   uploadBtn: $("upload-btn"),
+  uploadMllBtn: $("upload-mll-btn"),
   uploadProgressWrap: $("upload-progress-wrap"),
   uploadProgressFill: $("upload-progress-fill"),
   uploadStatus: $("upload-status"),
@@ -155,57 +188,124 @@ function formatBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const MAX_WALL_DIM = 1024;
+
+function getEffectiveMll() {
+  if (!state.mllResult) return null;
+  return applyWallTransformToMll(state.mllResult, {
+    rotate: state.wallRotate,
+    mirror: state.wallMirror,
+    shape: state.wallShape,
+  });
+}
+
+function getEffectiveDimensions() {
+  if (state.sizeMode === "mll" && state.mllResult) {
+    const eff = getEffectiveMll();
+    return {
+      width: Math.min(MAX_WALL_DIM, Math.max(1, eff.width)),
+      height: Math.min(MAX_WALL_DIM, Math.max(1, eff.height)),
+    };
+  }
+  const eff = transformedDimensions(state.width, state.height, state.wallRotate);
+  return {
+    width: Math.min(MAX_WALL_DIM, Math.max(1, eff.width)),
+    height: Math.min(MAX_WALL_DIM, Math.max(1, eff.height)),
+  };
+}
+
+function getActiveExportMask(w, h) {
+  if (!state.bakeMask) return null;
+  const effMll = state.sizeMode === "mll" ? getEffectiveMll() : null;
+  return buildExportMask({
+    width: w,
+    height: h,
+    shape: state.wallShape,
+    mllResult: effMll,
+  });
+}
+
 function suggestFilename() {
+  const { width, height } = getEffectiveDimensions();
   const base = (state.source?.name || "clip")
     .replace(/\.[^.]+$/, "")
     .replace(/[^a-zA-Z0-9_-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 28) || "clip";
+  const shapeTag = state.wallShape !== "rectangle" ? `_${state.wallShape}` : "";
   const suffix = state.sizeMode === "mll" && state.mllResult
-    ? `${state.mllResult.className.replace(/Layout$/i, "").toLowerCase()}_${state.width}x${state.height}`
-    : `${state.width}x${state.height}`;
+    ? `${state.mllResult.className.replace(/Layout$/i, "").toLowerCase()}_${width}x${height}${shapeTag}`
+    : `${width}x${height}${shapeTag}`;
   return `${base}_${suffix}.${state.format}`;
 }
 
+function syncSuggestedFilename() {
+  if (!state.filenameEdited) {
+    els.uploadFilename.value = suggestFilename();
+  }
+}
+
 function invalidateExport() {
+  state.exportEpoch++;
   state.lastExport = null;
   els.downloadBtn.disabled = true;
   els.budgetFill.style.width = "0%";
   els.budgetFill.className = "budget-fill";
-  const capText = state.storage === "flash" ? "Cap: 256 KB LittleFS" : "SD Card (/sd/, Unlimited)";
+  const capText = state.storage === "sd"
+    ? "SD Card (/sd/, Unlimited)"
+    : state.flashBudget > 0
+      ? `Target: ${formatBytes(state.flashBudget)} Flash`
+      : "Flash (No cap — board free space)";
   els.budgetNums.textContent = `Not converted yet · ${capText}`;
   els.encodeStatus.textContent = "Settings changed — click Convert & Optimize";
   updateSpecReadouts();
 }
 
 function updateSpecReadouts() {
+  const { width, height } = getEffectiveDimensions();
   const fmtUpper = state.format.toUpperCase();
-  const capShort = state.storage === "flash" ? "Flash ≤256 KB" : "SD Unlimited";
-  els.topbarSpec.textContent = `${state.width}×${state.height} · ${state.fps} fps · ${fmtUpper} · ${capShort}`;
+  const capShort = state.storage === "sd"
+    ? "SD Unlimited"
+    : state.flashBudget > 0
+      ? `Flash ≤${formatBytes(state.flashBudget)}`
+      : "Flash Free Space";
+  const shapeNote = state.wallShape !== "rectangle" ? ` · ${state.wallShape}` : "";
+  els.topbarSpec.textContent = `${width}×${height}${shapeNote} · ${state.fps} fps · ${fmtUpper} · ${capShort}`;
 
   let targetName = "Custom";
   if (state.sizeMode === "panel") {
     const p = PANEL_PRESETS.find((x) => x.id === state.activePresetId);
     targetName = p ? p.name : "Panel";
   } else if (state.sizeMode === "mll" && state.mllResult) {
-    const gapNote = state.mllResult.gapCount > 0 ? `, ${state.mllResult.gapCount.toLocaleString()} gaps` : "";
-    targetName = `${state.mllResult.className} (${state.mllResult.lightCount.toLocaleString()} LEDs${gapNote})`;
+    const eff = getEffectiveMll();
+    const ps = eff.panelSummary;
+    const panelNote = ps && ps.hasMarkers ? `${ps.count}× ${ps.cols}×${ps.rows}, ` : "";
+    const gapNote = eff.gapCount > 0 ? `, ${eff.gapCount.toLocaleString()} gaps` : "";
+    targetName = `${eff.className} (${panelNote}${eff.lightCount.toLocaleString()} LEDs${gapNote})`;
   }
-  els.stageBadge.textContent = `${state.width}×${state.height} · ${targetName}`;
+  const transformBits = [];
+  if (state.wallShape !== "rectangle") transformBits.push(state.wallShape);
+  if (state.wallRotate) transformBits.push(`${state.wallRotate}°`);
+  if (state.wallMirror !== "none") transformBits.push(`mirror ${state.wallMirror}`);
+  const tSuffix = transformBits.length ? ` · ${transformBits.join(", ")}` : "";
+  els.stageBadge.textContent = `${width}×${height} · ${targetName}${tSuffix}`;
 
   const compatMap = {
-    avi: "ESP32 ROM TJpgDec Ready (RIFF MJPEG AVI)",
-    mjpeg: "ESP32 ROM TJpgDec Ready (Raw MJPEG Stream)",
+    avi: "ESP32 ROM TJpgDec Ready (RIFF MJPEG AVI · Exact FPS)",
+    mjpeg: state.fps === 25
+      ? "ESP32 ROM TJpgDec Ready (Raw MJPEG · 25 fps)"
+      : `Raw MJPEG has no FPS header — ESP32 plays at 25 fps (${(25 / state.fps).toFixed(1)}× speed); prefer .avi`,
     gif: "MoonLight 18 KB Streaming GifDecoder Ready (GIF89a)",
     mp4: "Host / Computer Only (ffmpeg) — use .avi, .mjpeg, or .gif on ESP32 boards",
     ppm: "Lossless P6 PPM Fixture — not scanned on ESP32 boards",
   };
-  const boardNative = ["avi", "mjpeg", "gif"].includes(state.format);
+  const isClean = state.format === "avi" || state.format === "gif" || (state.format === "mjpeg" && state.fps === 25);
   els.compatBadge.textContent = compatMap[state.format] || "MoonLight Ready";
-  els.compatBadge.className = boardNative ? "compat-tag" : "compat-tag warn";
+  els.compatBadge.className = isClean ? "compat-tag" : "compat-tag warn";
 
   els.jpegOpts.classList.toggle("hidden", !["mp4", "avi", "mjpeg"].includes(state.format));
   els.gifOpts.classList.toggle("hidden", state.format !== "gif");
+  els.flashBudgetWrap.classList.toggle("hidden", state.storage !== "flash");
 
   updateUploadMetadata();
 }
@@ -258,7 +358,7 @@ function applyPanelPreset(p) {
   els.fpsVal.textContent = `${p.fps} fps`;
   els.outputFormat.value = p.format;
   els.storageTarget.value = p.storage;
-  els.uploadFilename.value = suggestFilename();
+  syncSuggestedFilename();
 
   renderPanelPresets();
   invalidateExport();
@@ -280,16 +380,22 @@ function reparseMll(rebuildControls = true) {
   try {
     const res = evaluateMll(state.mllSource, state.mllOverrides);
     state.mllResult = res;
-    els.mllSummary.className = "mll-summary";
-    const gapText = res.gapCount > 0 ? ` · ${res.gapCount.toLocaleString()} gaps` : "";
-    els.mllSummary.textContent = `${res.className} · ${res.width}×${res.height} grid · ${res.lightCount.toLocaleString()} LEDs${gapText}`;
+    const eff = getEffectiveMll();
+    els.mllSummary.className = res.warnings?.length ? "mll-summary warn" : "mll-summary";
+    const ps = eff.panelSummary;
+    const panelText = ps && ps.hasMarkers
+      ? ` · ${ps.count}× ${ps.cols}×${ps.rows}${ps.autoScanRate ? ` (1/${ps.autoScanRate} scan)` : ""}`
+      : "";
+    const gapText = eff.gapCount > 0 ? ` · ${eff.gapCount.toLocaleString()} gaps` : "";
+    const warnText = res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : "";
+    els.mllSummary.textContent = `${eff.className} · ${eff.width}×${eff.height}${panelText} · ${eff.lightCount.toLocaleString()} LEDs${gapText}${warnText}`;
 
     if (state.sizeMode === "mll") {
-      state.width = Math.min(512, Math.max(1, res.width));
-      state.height = Math.min(512, Math.max(1, res.height));
+      state.width = Math.min(MAX_WALL_DIM, Math.max(1, res.width));
+      state.height = Math.min(MAX_WALL_DIM, Math.max(1, res.height));
       els.customWidth.value = String(state.width);
       els.customHeight.value = String(state.height);
-      els.uploadFilename.value = suggestFilename();
+      syncSuggestedFilename();
     }
 
     if (rebuildControls) renderMllControls(res.controls);
@@ -302,6 +408,7 @@ function reparseMll(rebuildControls = true) {
       els.mllControls.innerHTML = "";
       els.mllControlsWrap.classList.add("hidden");
     }
+    invalidateExport();
   }
 }
 
@@ -339,7 +446,7 @@ function renderMllControls(controls) {
       const range = document.createElement("input");
       range.type = "range";
       range.min = String(ctrl.min);
-      range.max = String(Math.min(ctrl.max, 512));
+      range.max = String(ctrl.max);
       range.step = "1";
       range.value = String(ctrl.value);
       range.addEventListener("input", () => {
@@ -348,7 +455,33 @@ function renderMllControls(controls) {
         state.mllOverrides[ctrl.name] = num;
         reparseMll(false);
       });
-      field.append(label, range);
+      if (ctrl.max > 512) {
+        const row = document.createElement("div");
+        row.style.display = "grid";
+        row.style.gridTemplateColumns = "1fr 72px";
+        row.style.gap = "8px";
+        row.style.alignItems = "center";
+        const numInput = document.createElement("input");
+        numInput.type = "number";
+        numInput.min = String(ctrl.min);
+        numInput.max = String(ctrl.max);
+        numInput.value = String(ctrl.value);
+        numInput.addEventListener("change", () => {
+          const num = Math.min(ctrl.max, Math.max(ctrl.min, Number(numInput.value) || ctrl.min));
+          numInput.value = String(num);
+          range.value = String(num);
+          valSpan.textContent = String(num);
+          state.mllOverrides[ctrl.name] = num;
+          reparseMll(false);
+        });
+        range.addEventListener("input", () => {
+          numInput.value = range.value;
+        });
+        row.append(range, numInput);
+        field.append(label, row);
+      } else {
+        field.append(label, range);
+      }
     }
 
     if (ctrl.description) {
@@ -374,14 +507,16 @@ function setSizeMode(mode) {
     const p = PANEL_PRESETS.find((x) => x.id === state.activePresetId) || PANEL_PRESETS[0];
     state.width = p.width;
     state.height = p.height;
+    if (state.viewMode === "mll") setViewMode("led");
   } else if (mode === "custom") {
-    state.width = Math.max(1, Math.min(512, Number(els.customWidth.value) || 64));
-    state.height = Math.max(1, Math.min(512, Number(els.customHeight.value) || 64));
+    state.width = Math.max(1, Math.min(MAX_WALL_DIM, Number(els.customWidth.value) || 64));
+    state.height = Math.max(1, Math.min(MAX_WALL_DIM, Number(els.customHeight.value) || 64));
+    if (state.viewMode === "mll") setViewMode("led");
   } else if (mode === "mll") {
     reparseMll(true);
     setViewMode("mll");
   }
-  els.uploadFilename.value = suggestFilename();
+  syncSuggestedFilename();
   invalidateExport();
 }
 
@@ -390,6 +525,20 @@ function setViewMode(mode) {
   document.querySelectorAll("[data-view]").forEach((b) => {
     b.classList.toggle("active", b.dataset.view === mode);
   });
+}
+
+function refreshMllSummary() {
+  if (!state.mllResult) return;
+  const res = state.mllResult;
+  const eff = getEffectiveMll();
+  els.mllSummary.className = res.warnings?.length ? "mll-summary warn" : "mll-summary";
+  const ps = eff.panelSummary;
+  const panelText = ps && ps.hasMarkers
+    ? ` · ${ps.count}× ${ps.cols}×${ps.rows}${ps.autoScanRate ? ` (1/${ps.autoScanRate} scan)` : ""}`
+    : "";
+  const gapText = eff.gapCount > 0 ? ` · ${eff.gapCount.toLocaleString()} gaps` : "";
+  const warnText = res.warnings?.length ? ` · ⚠ ${res.warnings[0]}` : "";
+  els.mllSummary.textContent = `${eff.className} · ${eff.width}×${eff.height}${panelText} · ${eff.lightCount.toLocaleString()} LEDs${gapText}${warnText}`;
 }
 
 // --- Source Loading ---
@@ -419,7 +568,7 @@ function setSource(src) {
     if (state.playing) src.videoElement.play().catch(() => {});
   }
 
-  els.uploadFilename.value = suggestFilename();
+  syncSuggestedFilename();
   invalidateExport();
 }
 
@@ -450,17 +599,42 @@ async function handleIncomingFile(file) {
   }
 }
 
+function drawPanelOverlay(panels, ox, oy, cell) {
+  if (!state.panelOverlay || !panels || panels.length < 2) return;
+  previewCtx.save();
+  previewCtx.setLineDash([5, 4]);
+  previewCtx.lineWidth = 1.5;
+  previewCtx.font = "600 11px JetBrains Mono, ui-monospace, monospace";
+  previewCtx.textBaseline = "top";
+  for (let i = 0; i < panels.length; i++) {
+    const p = panels[i];
+    const rx = ox + p.minX * cell;
+    const ry = oy + p.minY * cell;
+    const rw = (p.maxX - p.minX + 1) * cell;
+    const rh = (p.maxY - p.minY + 1) * cell;
+    previewCtx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+    previewCtx.strokeRect(rx + 0.5, ry + 0.5, Math.max(1, rw - 1), Math.max(1, rh - 1));
+    const label = `P${i + 1}`;
+    const tw = previewCtx.measureText(label).width;
+    previewCtx.fillStyle = "rgba(12, 14, 17, 0.82)";
+    previewCtx.fillRect(rx + 4, ry + 4, tw + 8, 16);
+    previewCtx.fillStyle = "#fbbf24";
+    previewCtx.fillText(label, rx + 8, ry + 6);
+  }
+  previewCtx.restore();
+}
+
 // --- Live Canvas Renderer ---
 function drawPreviewStage() {
   if (!state.source) return;
-  const w = Math.max(1, state.width);
-  const h = Math.max(1, state.height);
+  const { width: w, height: h } = getEffectiveDimensions();
 
   if (frameCanvas.width !== w || frameCanvas.height !== h) {
     frameCanvas.width = w;
     frameCanvas.height = h;
   }
 
+  const exportMask = getActiveExportMask(w, h);
   const drawable = state.source.getFrameAt(state.currentTime);
   renderProcessedFrame(drawable, state.source.width, state.source.height, frameCtx, {
     width: w,
@@ -475,19 +649,19 @@ function drawPreviewStage() {
     gamma: state.gamma,
     pixelated: state.pixelated,
     cornerMarkers: state.cornerMarkers,
+    bakeTransform: state.bakeTransform,
+    wallRotate: state.wallRotate,
+    wallMirror: state.wallMirror,
+    exportMask,
   });
 
-  // Compute display canvas size keeping aspect ratio sharp up to 440px
+  // Compute display canvas size keeping true aspect ratio (including thin/wide walls) up to 440px
   const maxSide = 440;
   const aspect = w / h;
-  let dispW = maxSide;
-  let dispH = Math.round(maxSide / aspect);
-  if (dispH > maxSide) {
-    dispH = maxSide;
-    dispW = Math.round(maxSide * aspect);
-  }
-  dispW = Math.max(180, dispW);
-  dispH = Math.max(140, dispH);
+  let dispW = aspect >= 1 ? maxSide : Math.round(maxSide * aspect);
+  let dispH = aspect >= 1 ? Math.round(maxSide / aspect) : maxSide;
+  dispW = Math.max(80, Math.min(maxSide, dispW));
+  dispH = Math.max(80, Math.min(maxSide, dispH));
 
   if (els.previewCanvas.width !== dispW || els.previewCanvas.height !== dispH) {
     els.previewCanvas.width = dispW;
@@ -498,15 +672,21 @@ function drawPreviewStage() {
   previewCtx.fillRect(0, 0, dispW, dispH);
 
   if (state.viewMode === "flat") {
+    const cell = Math.min(dispW / w, dispH / h);
+    const drawW = w * cell;
+    const drawH = h * cell;
+    const ox = (dispW - drawW) / 2;
+    const oy = (dispH - drawH) / 2;
     previewCtx.imageSmoothingEnabled = false;
-    previewCtx.drawImage(frameCanvas, 0, 0, dispW, dispH);
+    previewCtx.drawImage(frameCanvas, ox, oy, drawW, drawH);
     return;
   }
 
   const imgData = frameCtx.getImageData(0, 0, w, h).data;
 
   if (state.viewMode === "mll" && state.mllResult) {
-    const { lights, gaps = [], width: lw, height: lh } = state.mllResult;
+    const eff = getEffectiveMll();
+    const { lights, gaps = [], width: lw, height: lh, panels = [] } = eff;
     const pad = 16;
     const cell = Math.min((dispW - pad * 2) / lw, (dispH - pad * 2) / lh);
     const ox = (dispW - lw * cell) / 2;
@@ -521,11 +701,13 @@ function drawPreviewStage() {
 
     if (cell < 4 || lights.length > 2048) {
       // High-density fast path (e.g. 128x128 round HUB75): blit an ImageData mask at 60fps
-      if (mllCanvas.width !== lw || mllCanvas.height !== lh) {
-        mllCanvas.width = lw;
-        mllCanvas.height = lh;
+      const bufW = Math.min(512, Math.max(1, lw));
+      const bufH = Math.min(512, Math.max(1, lh));
+      if (mllCanvas.width !== bufW || mllCanvas.height !== bufH) {
+        mllCanvas.width = bufW;
+        mllCanvas.height = bufH;
       }
-      const out = mllCtx.createImageData(lw, lh);
+      const out = mllCtx.createImageData(bufW, bufH);
       const od = out.data;
       // Dark background
       for (let i = 0; i < od.length; i += 4) {
@@ -534,10 +716,15 @@ function drawPreviewStage() {
         od[i + 2] = 7;
         od[i + 3] = 255;
       }
+      const mapBx = (x) => (bufW === lw ? x : Math.min(bufW - 1, Math.round((x / Math.max(1, lw - 1)) * (bufW - 1))));
+      const mapBy = (y) => (bufH === lh ? y : Math.min(bufH - 1, Math.round((y / Math.max(1, lh - 1)) * (bufH - 1))));
       // Subtle dark socket tint for addGap() slots so masked bezels remain legible
       for (let i = 0; i < gaps.length; i++) {
         const g = gaps[i];
-        const oIdx = (g.y * lw + g.x) * 4;
+        const bx = mapBx(g.x);
+        const by = mapBy(g.y);
+        if (bx < 0 || bx >= bufW || by < 0 || by >= bufH) continue;
+        const oIdx = (by * bufW + bx) * 4;
         od[oIdx] = 11;
         od[oIdx + 1] = 14;
         od[oIdx + 2] = 20;
@@ -549,10 +736,13 @@ function drawPreviewStage() {
       const denomY = Math.max(1, lh - 1);
       for (let i = 0; i < lights.length; i++) {
         const p = lights[i];
+        const bx = mapBx(p.x);
+        const by = mapBy(p.y);
+        if (bx < 0 || bx >= bufW || by < 0 || by >= bufH) continue;
         const sx = exactX ? p.x : Math.min(w - 1, Math.round((p.x / denomX) * (w - 1)));
         const sy = exactY ? p.y : Math.min(h - 1, Math.round((p.y / denomY) * (h - 1)));
         const sIdx = (sy * w + sx) * 4;
-        const oIdx = (p.y * lw + p.x) * 4;
+        const oIdx = (by * bufW + bx) * 4;
         od[oIdx] = imgData[sIdx];
         od[oIdx + 1] = imgData[sIdx + 1];
         od[oIdx + 2] = imgData[sIdx + 2];
@@ -570,6 +760,7 @@ function drawPreviewStage() {
       for (let x = ox; x < ox + drawW; x += step) {
         previewCtx.fillRect(x, oy, 1, drawH);
       }
+      drawPanelOverlay(panels, ox, oy, cell);
       return;
     }
 
@@ -606,34 +797,72 @@ function drawPreviewStage() {
       previewCtx.arc(cx, cy, radius, 0, Math.PI * 2);
       previewCtx.fill();
     }
+    drawPanelOverlay(panels, ox, oy, cell);
     return;
   }
 
-  // LED Matrix mode: realistic dark PCB pitch between LEDs
-  const cellW = dispW / w;
-  const cellH = dispH / h;
-  if (cellW < 3 || cellH < 3) {
-    // High density (128x128+): draw sharp pixel buffer + subtle diffuser mask
-    previewCtx.imageSmoothingEnabled = false;
-    previewCtx.drawImage(frameCanvas, 0, 0, dispW, dispH);
-    previewCtx.fillStyle = "rgba(0,0,0,0.22)";
-    for (let y = 0; y < dispH; y += Math.max(2, Math.round(cellH))) {
-      previewCtx.fillRect(0, y, dispW, 1);
+  // LED Matrix mode: uniform square pitch with realistic dark PCB + whole-wall shape mask
+  const pad = state.wallShape !== "rectangle" ? 10 : 0;
+  const cell = Math.min((dispW - pad * 2) / w, (dispH - pad * 2) / h);
+  const drawW = w * cell;
+  const drawH = h * cell;
+  const ox = (dispW - drawW) / 2;
+  const oy = (dispH - drawH) / 2;
+  const hasShape = state.wallShape !== "rectangle";
+
+  if (cell < 3) {
+    if (hasShape) {
+      if (mllCanvas.width !== w || mllCanvas.height !== h) {
+        mllCanvas.width = w;
+        mllCanvas.height = h;
+      }
+      const out = mllCtx.createImageData(w, h);
+      const od = out.data;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (wallShapeContains(state.wallShape, w, h, x, y)) {
+            od[i] = imgData[i];
+            od[i + 1] = imgData[i + 1];
+            od[i + 2] = imgData[i + 2];
+          } else {
+            od[i] = 11;
+            od[i + 1] = 14;
+            od[i + 2] = 20;
+          }
+          od[i + 3] = 255;
+        }
+      }
+      mllCtx.putImageData(out, 0, 0);
+      previewCtx.imageSmoothingEnabled = false;
+      previewCtx.drawImage(mllCanvas, ox, oy, drawW, drawH);
+    } else {
+      previewCtx.imageSmoothingEnabled = false;
+      previewCtx.drawImage(frameCanvas, ox, oy, drawW, drawH);
     }
-    for (let x = 0; x < dispW; x += Math.max(2, Math.round(cellW))) {
-      previewCtx.fillRect(x, 0, 1, dispH);
+    previewCtx.fillStyle = "rgba(0,0,0,0.22)";
+    const step = Math.max(2, Math.round(cell));
+    for (let y = oy; y < oy + drawH; y += step) {
+      previewCtx.fillRect(ox, y, drawW, 1);
+    }
+    for (let x = ox; x < ox + drawW; x += step) {
+      previewCtx.fillRect(x, oy, 1, drawH);
     }
   } else {
-    const rDot = Math.max(1.2, Math.min(cellW, cellH) * 0.4);
+    const rDot = Math.max(1.2, cell * 0.4);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
+        const cx = ox + (x + 0.5) * cell;
+        const cy = oy + (y + 0.5) * cell;
+        if (hasShape && !wallShapeContains(state.wallShape, w, h, x, y)) {
+          previewCtx.fillStyle = "rgba(255,255,255,0.06)";
+          previewCtx.beginPath();
+          previewCtx.arc(cx, cy, rDot * 0.72, 0, Math.PI * 2);
+          previewCtx.fill();
+          continue;
+        }
         const idx = (y * w + x) * 4;
-        const r = imgData[idx];
-        const g = imgData[idx + 1];
-        const b = imgData[idx + 2];
-        const cx = (x + 0.5) * cellW;
-        const cy = (y + 0.5) * cellH;
-        previewCtx.fillStyle = `rgb(${r},${g},${b})`;
+        previewCtx.fillStyle = `rgb(${imgData[idx]},${imgData[idx + 1]},${imgData[idx + 2]})`;
         previewCtx.beginPath();
         previewCtx.arc(cx, cy, rDot, 0, Math.PI * 2);
         previewCtx.fill();
@@ -643,6 +872,7 @@ function drawPreviewStage() {
 }
 
 function animationLoop(nowMs) {
+  requestAnimationFrame(animationLoop);
   if (!state.lastTickMs) state.lastTickMs = nowMs;
   const dt = (nowMs - state.lastTickMs) / 1000;
   state.lastTickMs = nowMs;
@@ -665,14 +895,51 @@ function animationLoop(nowMs) {
   }
 
   if (!state.converting) {
-    drawPreviewStage();
+    try {
+      drawPreviewStage();
+    } catch (err) {
+      console.error("Preview render error:", err);
+    }
   }
-  requestAnimationFrame(animationLoop);
 }
 
 // --- Convert & Download ---
 async function runConvert() {
   if (!state.source || state.converting) return;
+  const myEpoch = state.exportEpoch;
+  const { width, height } = getEffectiveDimensions();
+  const budgetBytes = state.storage === "flash" ? state.flashBudget : 0;
+  const exportMask = getActiveExportMask(width, height);
+  const encodeOpts = {
+    width,
+    height,
+    fps: state.fps,
+    maxFrames: state.maxFrames,
+    trimStart: state.trimStart,
+    trimEnd: state.trimEnd,
+    format: state.format,
+    storage: state.storage,
+    budgetBytes,
+    autoFit: state.autoFit,
+    jpegQuality: state.jpegQuality,
+    gifColors: state.gifColors,
+    dither: state.gifDither,
+    fit: state.fit,
+    zoom: state.zoom,
+    panX: state.panX,
+    panY: state.panY,
+    brightness: state.brightness,
+    contrast: state.contrast,
+    saturation: state.saturation,
+    gamma: state.gamma,
+    pixelated: state.pixelated,
+    cornerMarkers: state.cornerMarkers,
+    bakeTransform: state.bakeTransform,
+    wallRotate: state.wallRotate,
+    wallMirror: state.wallMirror,
+    exportMask,
+  };
+
   state.converting = true;
   els.convertBtn.disabled = true;
   els.downloadBtn.disabled = true;
@@ -686,66 +953,63 @@ async function runConvert() {
   try {
     const result = await encodeMedia(
       state.source,
-      {
-        width: state.width,
-        height: state.height,
-        fps: state.fps,
-        maxFrames: state.maxFrames,
-        trimStart: state.trimStart,
-        trimEnd: state.trimEnd,
-        format: state.format,
-        storage: state.storage,
-        autoFit: state.autoFit,
-        jpegQuality: state.jpegQuality,
-        gifColors: state.gifColors,
-        dither: state.gifDither,
-        fit: state.fit,
-        zoom: state.zoom,
-        panX: state.panX,
-        panY: state.panY,
-        brightness: state.brightness,
-        contrast: state.contrast,
-        saturation: state.saturation,
-        gamma: state.gamma,
-        pixelated: state.pixelated,
-        cornerMarkers: state.cornerMarkers,
-      },
+      encodeOpts,
       ({ stage, current, total }) => {
+        if (myEpoch !== state.exportEpoch) return;
         const label = stage === "extract" ? "Sampling frames" : "Encoding frames";
         els.encodeStatus.textContent = `${label} ${current}/${total}...`;
       },
     );
 
+    // Discard stale conversion if the user changed any setting mid-encode
+    if (myEpoch !== state.exportEpoch) {
+      return;
+    }
+
     state.lastExport = result;
     els.downloadBtn.disabled = false;
 
-    const pct = Math.min(100, Math.round((result.bytes.length / LITTLEFS_MAX_BYTES) * 100));
-    els.budgetFill.style.width = state.storage === "flash" ? `${pct}%` : "100%";
+    const hasTargetBudget = encodeOpts.storage === "flash" && budgetBytes > 0;
+    const pct = hasTargetBudget ? Math.min(100, Math.round((result.bytes.length / budgetBytes) * 100)) : 100;
+    els.budgetFill.style.width = `${pct}%`;
 
-    if (state.storage === "flash") {
-      els.budgetNums.textContent = `${formatBytes(result.bytes.length)} / 256.0 KB (${pct}%) · ${result.frameCount} frames @ ${result.fps} fps`;
+    if (hasTargetBudget) {
+      els.budgetNums.textContent = `${formatBytes(result.bytes.length)} / ${formatBytes(budgetBytes)} (${pct}%) · ${result.frameCount} frames @ ${result.fps} fps`;
       els.budgetFill.className = result.fitsFlash
         ? pct > 85 ? "budget-fill warn" : "budget-fill"
         : "budget-fill over";
-      if (!result.fitsFlash) {
-        els.compatBadge.textContent = "Over 256 KB LittleFS cap — switch to SD Card or shorten trim";
-        els.compatBadge.className = "compat-tag err";
-      } else if (result.autoAdjusted) {
-        els.compatBadge.textContent = `${result.adjustmentNote} · Ready for LittleFS`;
-        els.compatBadge.className = "compat-tag warn";
-      } else {
-        updateSpecReadouts();
-      }
+    } else if (encodeOpts.storage === "flash") {
+      els.budgetNums.textContent = `${formatBytes(result.bytes.length)} · ${result.frameCount} frames @ ${result.fps} fps (Flash free space)`;
+      els.budgetFill.className = "budget-fill";
     } else {
       els.budgetNums.textContent = `${formatBytes(result.bytes.length)} · ${result.frameCount} frames @ ${result.fps} fps (SD Card)`;
       els.budgetFill.className = "budget-fill";
+    }
+
+    if (result.exceedsJpegFrameLimit) {
+      els.compatBadge.textContent = `Frame (${formatBytes(result.maxFrameBytes)}) exceeds MoonLight 128 KB JPEG decoder ceiling`;
+      els.compatBadge.className = "compat-tag err";
+    } else if (hasTargetBudget && !result.fitsFlash) {
+      els.compatBadge.textContent = `Over ${formatBytes(budgetBytes)} target (v7.1 still uploads if flash has free space)`;
+      els.compatBadge.className = "compat-tag warn";
+    } else if (result.mjpegSpeedMismatch) {
+      const prefix = result.autoAdjusted ? `${result.adjustmentNote} · ` : "";
+      els.compatBadge.textContent = `${prefix}Raw MJPEG plays at fixed 25 fps on ESP32 (${(25 / result.requestedFps).toFixed(1)}× speed); prefer .avi`;
+      els.compatBadge.className = "compat-tag warn";
+    } else if (result.autoAdjusted) {
+      els.compatBadge.textContent = `${result.adjustmentNote} · Ready for MoonLight`;
+      els.compatBadge.className = "compat-tag warn";
+    } else {
       updateSpecReadouts();
     }
 
-    els.encodeStatus.textContent = `Converted ${result.width}×${result.height} .${result.extension} (${formatBytes(result.bytes.length)})`;
+    const maxFrameNote = result.maxFrameBytes > 0 ? ` · max frame ${formatBytes(result.maxFrameBytes)}` : "";
+    els.encodeStatus.textContent = `Converted ${result.width}×${result.height} .${result.extension} (${formatBytes(result.bytes.length)}${maxFrameNote})`;
     updateUploadMetadata();
   } catch (err) {
-    els.encodeStatus.textContent = `Conversion failed: ${err.message}`;
+    if (myEpoch === state.exportEpoch) {
+      els.encodeStatus.textContent = `Conversion failed: ${err.message}`;
+    }
   } finally {
     state.converting = false;
     els.convertBtn.disabled = false;
@@ -770,7 +1034,7 @@ function downloadLastExport() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// --- Tabs & Upload ---
+// --- Tabs, Board Sync & Upload ---
 function switchTab(tabId) {
   document.querySelectorAll(".tab-btn").forEach((b) => {
     const active = b.dataset.tab === tabId;
@@ -786,6 +1050,88 @@ function showUploadStatus(kind, msg) {
   els.uploadStatus.className = `notice ${kind}`;
   els.uploadStatus.textContent = msg;
   els.uploadStatus.classList.remove("hidden");
+}
+
+function showDetectedBoard(board) {
+  if (!board) return;
+  state.detectedBoard = board;
+  const parts = [];
+  if (board.width && board.height) {
+    parts.push(`${board.width}×${board.height}`);
+  }
+  if (board.lights != null) parts.push(`${board.lights.toLocaleString()} LEDs`);
+  if (board.shape && board.shape !== "rectangle") parts.push(`shape: ${board.shape}`);
+  if (board.rotate) parts.push(`rot: ${board.rotate}°`);
+  if (board.mirror && board.mirror !== "none") parts.push(`mirror: ${board.mirror}`);
+  if (board.freeFsBytes) parts.push(`free flash: ${formatBytes(board.freeFsBytes)}`);
+  if (board.hub75Status) parts.push(`HUB75: ${board.hub75Status}`);
+  if (!parts.length) return;
+  els.boardSyncText.textContent = `Board wall: ${parts.join(" · ")}`;
+  els.boardSyncBox.classList.remove("hidden");
+}
+
+function applyDetectedBoard() {
+  const b = state.detectedBoard;
+  if (!b) return;
+  const rot = b.rotate || 0;
+  let clampedFrom = null;
+  if (b.width && b.height) {
+    // Layouts.status reports post-rotation dimensions (`own_`); recover base panel dimensions so
+    // getEffectiveDimensions(width, height, wallRotate) matches the board's exact wall box.
+    const base = transformedDimensions(b.width, b.height, rot);
+    if (base.width > MAX_WALL_DIM || base.height > MAX_WALL_DIM) {
+      clampedFrom = `${b.width}×${b.height}`;
+    }
+    state.width = Math.max(1, Math.min(MAX_WALL_DIM, base.width));
+    state.height = Math.max(1, Math.min(MAX_WALL_DIM, base.height));
+    els.customWidth.value = String(state.width);
+    els.customHeight.value = String(state.height);
+    if (state.sizeMode !== "custom") {
+      setSizeMode("custom");
+    }
+  }
+  state.wallShape = b.shape || "rectangle";
+  state.wallRotate = rot;
+  state.wallMirror = b.mirror || "none";
+  els.wallShape.value = state.wallShape;
+  els.wallRotate.value = String(state.wallRotate);
+  els.wallMirror.value = state.wallMirror;
+
+  if (b.freeFsBytes && b.freeFsBytes > 0) {
+    const cap = Math.floor(b.freeFsBytes * 0.8);
+    if (cap >= 1048576) state.flashBudget = 1048576;
+    else if (cap >= 524288) state.flashBudget = 524288;
+    else state.flashBudget = 262144;
+    els.flashBudget.value = String(state.flashBudget);
+  }
+
+  refreshMllSummary();
+  syncSuggestedFilename();
+  invalidateExport();
+  const eff = getEffectiveDimensions();
+  if (clampedFrom) {
+    showUploadStatus(
+      "warn",
+      `Board wall (${clampedFrom}) exceeds Studio's ${MAX_WALL_DIM}px max side and was clamped to ${eff.width}×${eff.height}.`,
+    );
+  } else {
+    showUploadStatus(
+      "ok",
+      `Applied board wall settings (${eff.width}×${eff.height}, ${state.wallShape}, ${state.wallRotate}°, mirror ${state.wallMirror}).`,
+    );
+  }
+}
+
+function suggestMllFilename() {
+  const activePreset = MLL_PRESETS.find((p) => p.id === state.mllPresetId);
+  if (activePreset && activePreset.source === state.mllSource) {
+    return `${activePreset.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.mll`;
+  }
+  const cls = (state.mllResult?.className || "custom")
+    .replace(/Layout$/i, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .toLowerCase();
+  return `${cls || "custom"}.mll`;
 }
 
 // --- Wire Events ---
@@ -813,20 +1159,51 @@ function wireEvents() {
       state.height = h;
       els.customWidth.value = String(w);
       els.customHeight.value = String(h);
-      els.uploadFilename.value = suggestFilename();
+      syncSuggestedFilename();
       invalidateExport();
     });
   });
 
   // Custom W/H inputs
   const onCustomDim = () => {
-    state.width = Math.max(1, Math.min(512, Number(els.customWidth.value) || 64));
-    state.height = Math.max(1, Math.min(512, Number(els.customHeight.value) || 64));
-    els.uploadFilename.value = suggestFilename();
+    state.width = Math.max(1, Math.min(MAX_WALL_DIM, Number(els.customWidth.value) || 64));
+    state.height = Math.max(1, Math.min(MAX_WALL_DIM, Number(els.customHeight.value) || 64));
+    syncSuggestedFilename();
     invalidateExport();
   };
   els.customWidth.addEventListener("change", onCustomDim);
   els.customHeight.addEventListener("change", onCustomDim);
+
+  // Whole-wall shape, orientation & baking (MoonLight v7.1)
+  els.panelOverlay.addEventListener("change", () => {
+    state.panelOverlay = els.panelOverlay.checked;
+  });
+  els.wallShape.addEventListener("change", () => {
+    state.wallShape = els.wallShape.value;
+    refreshMllSummary();
+    syncSuggestedFilename();
+    invalidateExport();
+  });
+  els.wallRotate.addEventListener("change", () => {
+    state.wallRotate = Number(els.wallRotate.value) || 0;
+    refreshMllSummary();
+    syncSuggestedFilename();
+    invalidateExport();
+  });
+  els.wallMirror.addEventListener("change", () => {
+    state.wallMirror = els.wallMirror.value;
+    refreshMllSummary();
+    syncSuggestedFilename();
+    invalidateExport();
+  });
+  els.bakeMask.addEventListener("change", () => {
+    state.bakeMask = els.bakeMask.checked;
+    invalidateExport();
+  });
+  els.bakeTransform.addEventListener("change", () => {
+    state.bakeTransform = els.bakeTransform.checked;
+    invalidateExport();
+  });
 
   // Demo clips
   document.querySelectorAll("[data-demo]").forEach((btn) => {
@@ -902,11 +1279,15 @@ function wireEvents() {
   });
   els.outputFormat.addEventListener("change", () => {
     state.format = els.outputFormat.value;
-    els.uploadFilename.value = suggestFilename();
+    syncSuggestedFilename();
     invalidateExport();
   });
   els.storageTarget.addEventListener("change", () => {
     state.storage = els.storageTarget.value;
+    invalidateExport();
+  });
+  els.flashBudget.addEventListener("change", () => {
+    state.flashBudget = Number(els.flashBudget.value) || 0;
     invalidateExport();
   });
   els.autoFit.addEventListener("change", () => {
@@ -1020,29 +1401,51 @@ function wireEvents() {
   els.downloadBtn.addEventListener("click", downloadLastExport);
   els.jumpUploadBtn.addEventListener("click", () => switchTab("upload"));
 
-  // Upload actions
+  // Upload & Board Sync actions
   els.boardHost.addEventListener("input", updateUploadMetadata);
-  els.uploadFilename.addEventListener("input", updateUploadMetadata);
+  els.uploadFilename.addEventListener("input", () => {
+    state.filenameEdited = els.uploadFilename.value.trim().length > 0;
+    updateUploadMetadata();
+  });
 
   els.pingBoardBtn.addEventListener("click", async () => {
-    showUploadStatus("", "Testing connection...");
+    showUploadStatus("", "Testing connection & reading board wall state...");
     try {
       const res = await pingMoonLightBoard(els.boardHost.value);
+      if (res.board) showDetectedBoard(res.board);
       showUploadStatus("ok", `Connected to MoonLight at ${res.base}`);
     } catch (err) {
       showUploadStatus("err", err.message);
     }
   });
 
+  els.parseBoardJsonBtn.addEventListener("click", () => {
+    try {
+      const board = parseBoardState(els.boardStateJson.value);
+      showDetectedBoard(board);
+      showUploadStatus("ok", "Read MoonLight wall geometry from pasted JSON — click Apply Board Wall.");
+    } catch (err) {
+      showUploadStatus("err", `Invalid board JSON: ${err.message}`);
+    }
+  });
+
+  els.applyBoardWallBtn.addEventListener("click", applyDetectedBoard);
+
   els.uploadBtn.addEventListener("click", async () => {
+    if (state.converting) return;
     if (!state.lastExport) {
       await runConvert();
       if (!state.lastExport) return;
     }
-    if (state.storage === "flash" && !state.lastExport.fitsFlash) {
-      showUploadStatus("err", "File exceeds the 256 KB LittleFS flash upload cap. Switch storage to SD Card (/sd/) or shorten the clip.");
+    const exp = state.lastExport;
+    if (exp.exceedsJpegFrameLimit) {
+      showUploadStatus(
+        "err",
+        `A frame (${formatBytes(exp.maxFrameBytes)}) exceeds MoonLight's ${formatBytes(MAX_JPEG_FRAME_BYTES)} JPEG decoder ceiling. Lower quality or dimensions first.`,
+      );
       return;
     }
+    const uploadSize = exp.bytes.length;
     els.uploadBtn.disabled = true;
     els.uploadProgressWrap.classList.remove("hidden");
     els.uploadProgressFill.style.width = "0%";
@@ -1052,18 +1455,47 @@ function wireEvents() {
       const res = await uploadToMoonLight({
         rawHost: els.boardHost.value,
         storage: state.storage,
-        extension: state.lastExport.extension,
+        extension: exp.extension,
         filename: els.uploadFilename.value || suggestFilename(),
-        bytes: state.lastExport.bytes,
+        bytes: exp.bytes,
         onProgress: (pct) => {
           els.uploadProgressFill.style.width = `${pct}%`;
         },
       });
-      showUploadStatus("ok", `Uploaded to ${res.base}${res.fullPath} (${formatBytes(state.lastExport.bytes)}). Select it in PictureService!`);
+      showUploadStatus("ok", `Uploaded to ${res.base}${res.fullPath} (${formatBytes(uploadSize)}). Select it in PictureService!`);
     } catch (err) {
       showUploadStatus("err", err.message);
     } finally {
       els.uploadBtn.disabled = false;
+    }
+  });
+
+  els.uploadMllBtn.addEventListener("click", async () => {
+    if (state.converting) return;
+    if (!state.mllSource.trim()) {
+      showUploadStatus("err", "No .mll layout script loaded. Switch to Layout & Size → Custom .mll first.");
+      return;
+    }
+    const target = buildMllTargetPath(suggestMllFilename());
+    els.uploadMllBtn.disabled = true;
+    els.uploadProgressWrap.classList.remove("hidden");
+    els.uploadProgressFill.style.width = "0%";
+    showUploadStatus("", `Uploading ${target.filename} to ${target.fullPath}...`);
+
+    try {
+      const res = await uploadMllToMoonLight({
+        rawHost: els.boardHost.value,
+        filename: target.filename,
+        source: state.mllSource,
+        onProgress: (pct) => {
+          els.uploadProgressFill.style.width = `${pct}%`;
+        },
+      });
+      showUploadStatus("ok", `Uploaded .mll layout to ${res.base}${res.fullPath}. Reload Layouts on your board to select it!`);
+    } catch (err) {
+      showUploadStatus("err", err.message);
+    } finally {
+      els.uploadMllBtn.disabled = false;
     }
   });
 

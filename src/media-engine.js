@@ -294,7 +294,7 @@ export function createDemoSource(kind = "synthwave") {
 
 /**
  * Draw a single source frame onto `targetCtx` with fit mode, pan/zoom, LED color grading,
- * and optional R/G/B/W corner orientation markers.
+ * optional whole-wall orientation bake, optional shape/.mll black mask bake, and optional corner markers.
  */
 export function renderProcessedFrame(sourceDrawable, srcW, srcH, targetCtx, opts) {
   const {
@@ -310,6 +310,10 @@ export function renderProcessedFrame(sourceDrawable, srcW, srcH, targetCtx, opts
     gamma = 1,
     pixelated = false,
     cornerMarkers = false,
+    bakeTransform = false,
+    wallRotate = 0,
+    wallMirror = "none",
+    exportMask = null,
   } = opts;
 
   targetCtx.save();
@@ -318,24 +322,37 @@ export function renderProcessedFrame(sourceDrawable, srcW, srcH, targetCtx, opts
   targetCtx.imageSmoothingEnabled = !pixelated;
   targetCtx.imageSmoothingQuality = "high";
 
-  let drawW = width;
-  let drawH = height;
+  const swapAxes = bakeTransform && (wallRotate === 90 || wallRotate === 270);
+  const boxW = swapAxes ? height : width;
+  const boxH = swapAxes ? width : height;
+
+  if (bakeTransform && (wallRotate || (wallMirror && wallMirror !== "none"))) {
+    targetCtx.translate(width / 2, height / 2);
+    const sx = wallMirror === "X" || wallMirror === "XY" ? -1 : 1;
+    const sy = wallMirror === "Y" || wallMirror === "XY" ? -1 : 1;
+    targetCtx.scale(sx, sy);
+    if (wallRotate) targetCtx.rotate((wallRotate * Math.PI) / 180);
+    targetCtx.translate(-boxW / 2, -boxH / 2);
+  }
+
+  let drawW = boxW;
+  let drawH = boxH;
 
   if (fit === "contain") {
-    const scale = Math.min(width / srcW, height / srcH) * zoom;
+    const scale = Math.min(boxW / srcW, boxH / srcH) * zoom;
     drawW = srcW * scale;
     drawH = srcH * scale;
   } else if (fit === "cover") {
-    const scale = Math.max(width / srcW, height / srcH) * zoom;
+    const scale = Math.max(boxW / srcW, boxH / srcH) * zoom;
     drawW = srcW * scale;
     drawH = srcH * scale;
   } else {
-    drawW = width * zoom;
-    drawH = height * zoom;
+    drawW = boxW * zoom;
+    drawH = boxH * zoom;
   }
 
-  const dx = (width - drawW) / 2 + (panX * width) / 100;
-  const dy = (height - drawH) / 2 + (panY * height) / 100;
+  const dx = (boxW - drawW) / 2 + (panX * boxW) / 100;
+  const dy = (boxH - drawH) / 2 + (panY * boxH) / 100;
 
   // Apply CSS canvas filters for brightness/contrast/saturation
   if (brightness !== 1 || contrast !== 1 || saturation !== 1) {
@@ -345,15 +362,18 @@ export function renderProcessedFrame(sourceDrawable, srcW, srcH, targetCtx, opts
   targetCtx.filter = "none";
   targetCtx.restore();
 
-  // Apply LED gamma curve if != 1.0
-  if (Math.abs(gamma - 1) > 0.01) {
+  // Apply LED gamma curve to image pixels before drawing corner markers
+  const needGamma = Math.abs(gamma - 1) > 0.01;
+  if (needGamma) {
     const img = targetCtx.getImageData(0, 0, width, height);
     const data = img.data;
     const lut = new Uint8Array(256);
     for (let i = 0; i < 256; i++) {
       lut[i] = Math.round(Math.pow(i / 255, gamma) * 255);
     }
-    for (let i = 0; i < data.length; i += 4) {
+    const pixels = width * height;
+    for (let p = 0; p < pixels; p++) {
+      const i = p * 4;
       data[i] = lut[data[i]];
       data[i + 1] = lut[data[i + 1]];
       data[i + 2] = lut[data[i + 2]];
@@ -373,7 +393,26 @@ export function renderProcessedFrame(sourceDrawable, srcW, srcH, targetCtx, opts
     targetCtx.fillStyle = "#ffffff";
     targetCtx.fillRect(width - m, height - m, m, m);
   }
+
+  // Apply black shape/.mll mask LAST so masked corners always stay pure black
+  if (exportMask && exportMask.length === width * height) {
+    const img = targetCtx.getImageData(0, 0, width, height);
+    const data = img.data;
+    const pixels = width * height;
+    for (let p = 0; p < pixels; p++) {
+      if (!exportMask[p]) {
+        const i = p * 4;
+        data[i] = 0;
+        data[i + 1] = 0;
+        data[i + 2] = 0;
+        data[i + 3] = 255;
+      }
+    }
+    targetCtx.putImageData(img, 0, 0);
+  }
 }
+
+export const MAX_JPEG_FRAME_BYTES = 128 * 1024; // MoonLight VideoDemux.cpp single-frame JPEG ceiling
 
 async function canvasToJpegBytes(canvas, quality) {
   const blob = await new Promise((resolve, reject) => {
@@ -422,17 +461,22 @@ export async function extractProcessedFrames(source, opts, onProgress) {
 }
 
 /**
- * Encode processed frames into the selected format, optionally auto-fitting under 256 KB LittleFS cap.
+ * Encode processed frames into the selected format, optionally auto-fitting under `budgetBytes`
+ * and ensuring every JPEG frame stays under MoonLight's 128 KiB decoder ceiling.
  */
 export async function encodeMedia(source, opts, onProgress) {
   const {
     format = "avi",
     storage = "flash",
     autoFit = true,
+    budgetBytes = LITTLEFS_MAX_BYTES,
     jpegQuality = 0.72,
     gifColors = 128,
     dither = true,
   } = opts;
+
+  const hasBudget = storage === "flash" && budgetBytes > 0;
+  const safeBudget = hasBudget ? Math.max(8192, Math.floor(budgetBytes * 0.96)) : Infinity;
 
   const extracted = await extractProcessedFrames(source, opts, onProgress);
   const { frames, width, height, fps } = extracted;
@@ -452,6 +496,8 @@ export async function encodeMedia(source, opts, onProgress) {
     return jpegs;
   };
 
+  const maxOf = (jpegs) => jpegs.reduce((m, j) => (j.length > m ? j.length : m), 0);
+
   const muxJpegs = (jpegs, outFps) => {
     if (format === "mp4") return encodeMjpegMp4(jpegs, { width, height, fps: outFps });
     if (format === "avi") return encodeMjpegAvi(jpegs, { width, height, fps: outFps });
@@ -463,14 +509,15 @@ export async function encodeMedia(source, opts, onProgress) {
   let usedColors = gifColors;
   let usedFrames = frames.length;
   let usedFps = fps;
+  let maxFrameBytes = 0;
   let autoAdjusted = false;
   let adjustmentNote = "";
 
   if (format === "ppm") {
     bytes = encodePpm(frames, { width, height });
-    if (storage === "flash" && autoFit && bytes.length > LITTLEFS_SAFE_BYTES) {
+    if (hasBudget && autoFit && bytes.length > safeBudget) {
       const bytesPerFrame = Math.max(1, Math.ceil(bytes.length / frames.length));
-      const maxFitFrames = Math.max(1, Math.floor(LITTLEFS_SAFE_BYTES / bytesPerFrame));
+      const maxFitFrames = Math.max(1, Math.floor(safeBudget / bytesPerFrame));
       if (maxFitFrames < frames.length) {
         const stride = frames.length / maxFitFrames;
         const trimmed = [];
@@ -478,20 +525,19 @@ export async function encodeMedia(source, opts, onProgress) {
         bytes = encodePpm(trimmed, { width, height });
         usedFrames = trimmed.length;
         autoAdjusted = true;
-        adjustmentNote = `Trimmed to ${usedFrames} frames to fit 256 KB LittleFS`;
+        adjustmentNote = `Trimmed to ${usedFrames} frames to fit budget`;
       }
     }
   } else if (format === "gif") {
     bytes = encodeAnimatedGif(frames, { width, height, maxColors: usedColors, dither });
-    if (storage === "flash" && autoFit && bytes.length > LITTLEFS_SAFE_BYTES) {
-      // Step 1: reduce palette size + disable dithering if needed
+    if (hasBudget && autoFit && bytes.length > safeBudget) {
       const attempts = [
         { colors: Math.min(usedColors, 64), dither: false },
         { colors: Math.min(usedColors, 32), dither: false },
         { colors: Math.min(usedColors, 16), dither: false },
       ];
       for (const a of attempts) {
-        if (bytes.length <= LITTLEFS_SAFE_BYTES) break;
+        if (bytes.length <= safeBudget) break;
         const candidate = encodeAnimatedGif(frames, { width, height, maxColors: a.colors, dither: a.dither });
         if (candidate.length < bytes.length) {
           bytes = candidate;
@@ -500,42 +546,59 @@ export async function encodeMedia(source, opts, onProgress) {
           adjustmentNote = `Auto-fit: ${usedColors}-color palette`;
         }
       }
-      // Step 2: subsample frames if still over cap
-      if (bytes.length > LITTLEFS_SAFE_BYTES && frames.length > 4) {
-        const ratio = LITTLEFS_SAFE_BYTES / bytes.length;
-        const targetCount = Math.max(2, Math.floor(frames.length * ratio * 0.92));
-        const sub = [];
-        for (let i = 0; i < targetCount; i++) {
-          const srcIdx = Math.min(frames.length - 1, Math.floor((i * frames.length) / targetCount));
-          const f = frames[srcIdx];
-          sub.push({ rgba: f.rgba, delayMs: Math.round(f.delayMs * (frames.length / targetCount)) });
+      if (bytes.length > safeBudget && frames.length > 2) {
+        let targetCount = Math.max(2, Math.floor(frames.length * (safeBudget / bytes.length) * 0.92));
+        for (let pass = 0; pass < 3 && bytes.length > safeBudget && targetCount >= 2; pass++) {
+          const sub = [];
+          for (let i = 0; i < targetCount; i++) {
+            const srcIdx = Math.min(frames.length - 1, Math.floor((i * frames.length) / targetCount));
+            const f = frames[srcIdx];
+            sub.push({ rgba: f.rgba, delayMs: Math.round(f.delayMs * (frames.length / targetCount)) });
+          }
+          bytes = encodeAnimatedGif(sub, { width, height, maxColors: usedColors, dither: false });
+          usedFrames = sub.length;
+          usedFps = Math.max(1, Math.round((fps * targetCount) / frames.length));
+          autoAdjusted = true;
+          adjustmentNote = `Auto-fit: ${usedColors} colors, ${usedFrames} frames (~${usedFps} fps)`;
+          targetCount = Math.max(1, Math.floor(targetCount * 0.78));
         }
-        bytes = encodeAnimatedGif(sub, { width, height, maxColors: usedColors, dither: false });
-        usedFrames = sub.length;
-        usedFps = Math.max(1, Math.round((fps * targetCount) / frames.length));
-        autoAdjusted = true;
-        adjustmentNote = `Auto-fit: ${usedColors} colors, ${usedFrames} frames (~${usedFps} fps)`;
       }
     }
   } else {
     // MJPEG MP4 / AVI / raw MJPEG
     let jpegs = await encodeJpegSequence(frames, usedQuality);
+    maxFrameBytes = maxOf(jpegs);
+
+    // Enforce MoonLight's 128 KiB single-frame JPEG decoder ceiling (VideoDemux.cpp)
+    if (maxFrameBytes > MAX_JPEG_FRAME_BYTES) {
+      for (const q of [0.65, 0.5, 0.38, 0.25, 0.15]) {
+        if (q >= usedQuality) continue;
+        jpegs = await encodeJpegSequence(frames, q);
+        usedQuality = q;
+        maxFrameBytes = maxOf(jpegs);
+        autoAdjusted = true;
+        adjustmentNote = `Capped JPEG quality to ${Math.round(q * 100)}% (≤128 KB/frame decoder limit)`;
+        if (maxFrameBytes <= MAX_JPEG_FRAME_BYTES) break;
+      }
+    }
     bytes = muxJpegs(jpegs, usedFps);
 
-    if (storage === "flash" && autoFit && bytes.length > LITTLEFS_SAFE_BYTES) {
-      // Binary search JPEG quality down to 0.18
+    if (hasBudget && autoFit && bytes.length > safeBudget) {
       let lo = 0.18;
       let hi = Math.max(lo, usedQuality);
       let bestBytes = null;
       let bestQ = lo;
+      let bestMaxFrame = maxFrameBytes;
 
       for (let iter = 0; iter < 5; iter++) {
         const mid = (lo + hi) / 2;
         const candJpegs = await encodeJpegSequence(frames, mid);
+        const candMax = maxOf(candJpegs);
         const candBytes = muxJpegs(candJpegs, usedFps);
-        if (candBytes.length <= LITTLEFS_SAFE_BYTES) {
+        if (candBytes.length <= safeBudget && candMax <= MAX_JPEG_FRAME_BYTES) {
           bestBytes = candBytes;
           bestQ = mid;
+          bestMaxFrame = candMax;
           lo = mid;
         } else {
           hi = mid;
@@ -545,25 +608,39 @@ export async function encodeMedia(source, opts, onProgress) {
       if (bestBytes) {
         bytes = bestBytes;
         usedQuality = Math.round(bestQ * 100) / 100;
+        maxFrameBytes = bestMaxFrame;
         autoAdjusted = true;
         adjustmentNote = `Auto-fit: JPEG quality ${Math.round(usedQuality * 100)}%`;
       } else {
-        // Still too large at quality 0.18: subsample frame count
-        const lowJpegs = await encodeJpegSequence(frames, 0.28);
+        const lowJpegs = await encodeJpegSequence(frames, Math.min(usedQuality, 0.28));
         const lowBytes = muxJpegs(lowJpegs, usedFps);
-        const ratio = LITTLEFS_SAFE_BYTES / lowBytes.length;
-        const targetCount = Math.max(1, Math.floor(frames.length * ratio * 0.92));
-        const subJpegs = [];
-        for (let i = 0; i < targetCount; i++) {
-          const srcIdx = Math.min(lowJpegs.length - 1, Math.floor((i * lowJpegs.length) / targetCount));
-          subJpegs.push(lowJpegs[srcIdx]);
+        let targetCount = Math.max(1, Math.floor(frames.length * (safeBudget / lowBytes.length) * 0.92));
+        let subJpegs = lowJpegs;
+        for (let pass = 0; pass < 3; pass++) {
+          if (format === "mjpeg") {
+            // Raw .mjpeg has no FPS header and plays at fixed 25 fps on ESP32; trim leading frames
+            // instead of striding so playback does not fast-forward.
+            subJpegs = lowJpegs.slice(0, targetCount);
+          } else {
+            subJpegs = [];
+            for (let i = 0; i < targetCount; i++) {
+              const srcIdx = Math.min(lowJpegs.length - 1, Math.floor((i * lowJpegs.length) / targetCount));
+              subJpegs.push(lowJpegs[srcIdx]);
+            }
+          }
+          const candFps = format === "mjpeg" ? 25 : Math.max(1, Math.round((fps * subJpegs.length) / frames.length));
+          bytes = muxJpegs(subJpegs, candFps);
+          if (bytes.length <= safeBudget || targetCount <= 1) break;
+          targetCount = Math.max(1, Math.floor(targetCount * 0.8));
         }
         usedFrames = subJpegs.length;
-        usedFps = Math.max(1, Math.round((fps * targetCount) / frames.length));
-        usedQuality = 0.28;
-        bytes = muxJpegs(subJpegs, usedFps);
+        usedFps = format === "mjpeg" ? 25 : Math.max(1, Math.round((fps * usedFrames) / frames.length));
+        usedQuality = Math.min(usedQuality, 0.28);
+        maxFrameBytes = maxOf(subJpegs);
         autoAdjusted = true;
-        adjustmentNote = `Auto-fit: JPEG 28%, ${usedFrames} frames (~${usedFps} fps)`;
+        adjustmentNote = format === "mjpeg"
+          ? `Auto-fit: JPEG ${Math.round(usedQuality * 100)}%, trimmed to ${usedFrames} frames (raw .mjpeg plays at fixed 25 fps; prefer .avi)`
+          : `Auto-fit: JPEG ${Math.round(usedQuality * 100)}%, ${usedFrames} frames (~${usedFps} fps)`;
       }
     }
   }
@@ -582,12 +659,17 @@ export async function encodeMedia(source, opts, onProgress) {
     extension: format,
     width,
     height,
-    fps: usedFps,
+    fps: format === "mjpeg" ? 25 : usedFps,
+    requestedFps: fps,
+    mjpegSpeedMismatch: format === "mjpeg" && fps !== 25,
     frameCount: usedFrames,
     jpegQuality: usedQuality,
     gifColors: usedColors,
+    maxFrameBytes,
+    exceedsJpegFrameLimit: maxFrameBytes > MAX_JPEG_FRAME_BYTES,
+    budgetBytes: hasBudget ? budgetBytes : 0,
     autoAdjusted,
     adjustmentNote,
-    fitsFlash: bytes.length <= LITTLEFS_MAX_BYTES,
+    fitsFlash: !hasBudget || bytes.length <= budgetBytes,
   };
 }

@@ -5,12 +5,19 @@ import { join } from "node:path";
 
 import { evaluateMll } from "../src/mll-parser.js";
 import { PANEL_PRESETS, MLL_PRESETS } from "../src/mll-presets.js";
+import {
+  applyWallTransformToMll,
+  buildExportMask,
+  transformCoord,
+  transformedDimensions,
+  wallShapeContains,
+} from "../src/wall-model.js";
 import { encodeMjpegMp4 } from "../src/encoders/mp4-encoder.js";
 import { encodeMjpegAvi } from "../src/encoders/avi-encoder.js";
 import { encodeAnimatedGif } from "../src/encoders/gif-encoder.js";
 import { encodePpm, encodeRawMjpeg } from "../src/encoders/ppm-encoder.js";
 import { decodeGif } from "../src/gif-decoder.js";
-import { buildTargetPath, buildCurlCommand } from "../src/uploader.js";
+import { buildTargetPath, buildMllTargetPath, buildCurlCommand, parseBoardState } from "../src/uploader.js";
 
 // Synthetic baseline JPEG-like payloads (SOI .. EOI) for muxer verification
 function fakeJpeg(seed, payloadLen = 64) {
@@ -234,4 +241,264 @@ test("PPM and raw MJPEG encoders + uploader path formatting", () => {
   const p2 = buildTargetPath("sd", "gif", "plasma.gif");
   assert.equal(p2.fullPath, "/sd/gifs/plasma.gif");
   assert.ok(buildCurlCommand("192.168.1.50", p2.fullPath, p2.filename).includes("http://192.168.1.50/api/file"));
+  const m1 = buildMllTargetPath("stacked128_round");
+  assert.equal(m1.fullPath, "/moonlive/stacked128_round.mll");
 });
+
+test("nextPanel() and PanelRecorder mirror MoonLight v7.1 on stacked128 & stacked128_round", () => {
+  const stackedRound = MLL_PRESETS.find((p) => p.id === "stacked128_round.mll");
+  assert.ok(stackedRound, "stacked128_round.mll preset present");
+  const res = evaluateMll(stackedRound.source);
+  assert.equal(res.width, 128);
+  assert.equal(res.height, 128);
+  assert.equal(res.totalSlots, 16384);
+  assert.equal(res.lightCount + res.gapCount, 16384);
+  assert.equal(res.panels.length, 2);
+  assert.equal(res.panelSummary.hasMarkers, true);
+  assert.equal(res.panelSummary.count, 2);
+  assert.equal(res.panelSummary.cols, 128);
+  assert.equal(res.panelSummary.rows, 64);
+  assert.equal(res.panelSummary.allPlainRows, true);
+  assert.equal(res.panels[0].plainRows, true);
+  assert.equal(res.panels[1].plainRows, true);
+  assert.equal(res.panelSummary.autoScanRate, 32);
+
+  // Duplicate and trailing nextPanel() calls must be no-ops (matching LayoutPanels.h)
+  const dup = evaluateMll(`
+    class TwoPanels {
+      void placeLights() {
+        nextPanel();
+        for (int y = 0; y < 4; y++) {
+          for (int x = 0; x < 8; x++) {
+            if (x == 0 && y == 0) { addGap(x, y, 0); }
+            else { addLight(x, y, 0); }
+          }
+        }
+        nextPanel();
+        nextPanel();
+        for (int y = 4; y < 8; y++) {
+          for (int x = 0; x < 8; x++) { addLight(x, y, 0); }
+        }
+        nextPanel();
+      }
+    }
+  `);
+  assert.equal(dup.panels.length, 2);
+  assert.equal(dup.panels[0].rowLen, 8);
+  assert.equal(dup.panels[0].rows, 4);
+  assert.equal(dup.panels[0].plainRows, true);
+  assert.equal(dup.panels[1].minY, 4);
+  assert.equal(dup.panels[1].maxY, 7);
+});
+
+test("parser enforces origin-based bounds, warns on negative coords, and rejects stray braces & unknown functions", () => {
+  // Origin-based extent: offsets from (0,0) are preserved rather than silently re-anchored
+  const offset = evaluateMll(`
+    class Offset {
+      void placeLights() {
+        addLight(10, 5, 0);
+        addLight(11, 5, 0);
+      }
+    }
+  `);
+  assert.equal(offset.width, 12);
+  assert.equal(offset.height, 6);
+  assert.equal(offset.lights[0].x, 10);
+  assert.equal(offset.lights[0].y, 5);
+  assert.equal(offset.warnings.length, 0);
+
+  // Negative coordinates emit a clear warning
+  const neg = evaluateMll(`
+    class Neg {
+      void placeLights() {
+        addLight(-2, 0, 0);
+        addLight(2, 0, 0);
+      }
+    }
+  `);
+  assert.equal(neg.hasNegativeCoords, true);
+  assert.ok(neg.warnings.length >= 1);
+
+  // Stray '}' must throw immediately instead of hanging in an infinite loop
+  assert.throws(() => evaluateMll("}"), /unexpected '\}'/i);
+  assert.throws(() => evaluateMll("class Bad { } }"), /unexpected '\}'/i);
+
+  // Unknown function call must throw instead of silently returning 0
+  assert.throws(
+    () => evaluateMll("class BadFn { void placeLights() { int x = nope(1); addLight(x, 0, 0); } }"),
+    /unknown function 'nope'/i,
+  );
+});
+
+test("wall-model.js mirrors MoonLight LayoutTransform.h rotate-then-mirror & shape masks", () => {
+  // Rotate 90 CW then mirror X on 10x6:
+  // (0, 0) -> rot90 -> (5, 0) inside 6x10 -> mirrorX -> (0, 0)
+  // (9, 0) -> rot90 -> (5, 9) inside 6x10 -> mirrorX -> (0, 9)
+  assert.deepEqual(transformCoord(0, 0, 10, 6, 90, "X"), { x: 0, y: 0, width: 6, height: 10 });
+  assert.deepEqual(transformCoord(9, 0, 10, 6, 90, "X"), { x: 0, y: 9, width: 6, height: 10 });
+  assert.deepEqual(transformedDimensions(128, 64, 90), { width: 64, height: 128 });
+  assert.deepEqual(transformedDimensions(128, 64, 180), { width: 128, height: 64 });
+
+  // Circle vs ellipse on non-square 128x64:
+  // Pixel (10, 32) is outside inscribed circle (diameter 64 centered at x=64), but inside 128x64 ellipse
+  assert.equal(wallShapeContains("circle", 128, 64, 10, 32), false);
+  assert.equal(wallShapeContains("ellipse", 128, 64, 10, 32), true);
+  assert.equal(wallShapeContains("ellipse", 128, 64, 0, 0), false);
+
+  // applyWallTransformToMll swaps dims on 90 deg and turns out-of-circle lights into gaps
+  const grid = evaluateMll(MLL_PRESETS.find((p) => p.id === "grid.mll").source, { cols: 16, rows: 8 });
+  const t = applyWallTransformToMll(grid, { rotate: 90, mirror: "Y", shape: "circle" });
+  assert.equal(t.width, 8);
+  assert.equal(t.height, 16);
+  assert.equal(t.totalSlots, 128);
+  assert.ok(t.gapCount > 0 && t.lightCount < 128);
+
+  // Offset layout rotation matches MoonLight LayoutTransform.h (anchored to occupied box):
+  // (10, 0) and (11, 0) rotated 90° -> (10, 0) and (10, 1) -> extent 11×2 (not 1×12)
+  const offsetLayout = evaluateMll(`
+    class OffsetPair {
+      void placeLights() {
+        addLight(10, 0, 0);
+        addLight(11, 0, 0);
+      }
+    }
+  `);
+  const offsetRot = applyWallTransformToMll(offsetLayout, { rotate: 90, mirror: "none", shape: "rectangle" });
+  assert.equal(offsetRot.width, 11);
+  assert.equal(offsetRot.height, 2);
+  assert.deepEqual(
+    offsetRot.lights.map((p) => [p.x, p.y]),
+    [[10, 0], [10, 1]],
+  );
+
+  // buildExportMask returns null for unmodified rectangle, Uint8Array for circle
+  assert.equal(buildExportMask({ width: 16, height: 16, shape: "rectangle" }), null);
+  const mask = buildExportMask({ width: 16, height: 16, shape: "circle" });
+  assert.equal(mask.length, 256);
+  assert.equal(mask[0], 0); // top-left corner outside circle
+  assert.equal(mask[8 * 16 + 8], 1); // center inside circle
+});
+
+test("parseBoardState extracts MoonLight v7.1 wall dimensions, shape, orientation & File Manager flash gauge", () => {
+  const sample = {
+    modules: [
+      {
+        name: "Layouts",
+        status: "8192 lights · 64×128×1",
+        controls: [
+          { name: "rotate", value: "90°" },
+          { name: "mirror", value: "X" },
+          { name: "shape", value: "ellipse" },
+        ],
+      },
+      {
+        name: "Hub75Driver",
+        status: "128×64 × 2 · 1/32 scan",
+      },
+      {
+        name: "File Manager",
+        controls: [
+          { name: "flash", value: 400000, total: 2000000 },
+        ],
+      },
+    ],
+  };
+  const b = parseBoardState(sample);
+  assert.equal(b.lights, 8192);
+  assert.equal(b.width, 64);
+  assert.equal(b.height, 128);
+  assert.equal(b.depth, 1);
+  assert.equal(b.rotate, 90);
+  assert.equal(b.mirror, "X");
+  assert.equal(b.shape, "ellipse");
+  assert.equal(b.usedFsBytes, 400000);
+  assert.equal(b.totalFsBytes, 2000000);
+  assert.equal(b.freeFsBytes, 1600000);
+  assert.equal(b.hub75Status, "128×64 × 2 · 1/32 scan");
+});
+
+test("raw .mjpeg auto-fit preserves fixed 25 fps reporting and exportMask overrides cornerMarkers", async () => {
+  const { encodeMedia, renderProcessedFrame } = await import("../src/media-engine.js");
+  const prevImageData = globalThis.ImageData;
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.ImageData = class {
+      constructor(data, w, h) {
+        this.data = data;
+        this.width = w;
+        this.height = h;
+      }
+    };
+    const w = 16;
+    const h = 16;
+    const buf = new Uint8ClampedArray(w * h * 4);
+    const makeCtx = () => ({
+      fillStyle: "#000000",
+      filter: "none",
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+      save() {},
+      restore() {},
+      translate() {},
+      scale() {},
+      rotate() {},
+      drawImage() {},
+      fillRect(x, y, rw, rh) {
+        const isRed = this.fillStyle === "#ff0000";
+        for (let py = y; py < y + rh && py < h; py++) {
+          for (let px = x; px < x + rw && px < w; px++) {
+            const i = (py * w + px) * 4;
+            buf[i] = isRed ? 255 : 0;
+            buf[i + 1] = 0;
+            buf[i + 2] = 0;
+            buf[i + 3] = 255;
+          }
+        }
+      },
+      getImageData() {
+        return { data: new Uint8ClampedArray(buf) };
+      },
+      putImageData(img) {
+        buf.set(img.data);
+      },
+    });
+    globalThis.document = {
+      createElement: () => ({
+        width: w,
+        height: h,
+        getContext: () => makeCtx(),
+        toBlob: (cb) => cb(new Blob([new Uint8Array(1000)], { type: "image/jpeg" })),
+      }),
+    };
+
+    // 1. cornerMarkers + circular exportMask must leave corner (0,0) black
+    const ctx = makeCtx();
+    const mask = buildExportMask({ width: w, height: h, shape: "circle" });
+    renderProcessedFrame({}, w, h, ctx, { width: w, height: h, cornerMarkers: true, exportMask: mask });
+    assert.equal(buf[0], 0, "masked corner (0,0) stays black even with cornerMarkers enabled");
+
+    // 2. Raw .mjpeg auto-fit reports true ESP32 playback rate (25 fps), never fake 4 fps
+    const res = await encodeMedia(
+      { kind: "demo", width: w, height: h, duration: 2, getFrameAt() { return {}; } },
+      { width: w, height: h, fps: 25, format: "mjpeg", storage: "flash", budgetBytes: 8192 },
+    );
+    assert.equal(res.fps, 25);
+    assert.equal(res.mjpegSpeedMismatch, false);
+    assert.equal(res.autoAdjusted, true);
+    assert.match(res.adjustmentNote, /25 fps/);
+  } finally {
+    globalThis.ImageData = prevImageData;
+    globalThis.document = prevDocument;
+  }
+});
+
+test("every DOM element ID referenced in src/app.js exists in index.html", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const appJs = readFileSync(new URL("../src/app.js", import.meta.url), "utf8");
+  const ids = [...appJs.matchAll(/\$\("([^"]+)"\)/g)].map((m) => m[1]);
+  assert.ok(ids.length > 40, "expected DOM ID bindings in src/app.js");
+  for (const id of ids) {
+    assert.ok(html.includes(`id="${id}"`), `index.html missing id="${id}"`);
+  }
+});
+

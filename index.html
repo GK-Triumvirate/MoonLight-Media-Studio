@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MoonLight Media Studio — GIF &amp; Video Converter for LED Panels and .mll Layouts</title>
-  <meta name="description" content="Pure browser GIF and MJPEG video converter, resizer, .mll MoonLive layout previewer, 256 KB LittleFS auto-fitter, and LAN uploader for MoonLight ESP32 and HUB75 LED boards." />
+  <meta name="description" content="Pure browser GIF and MJPEG video converter, resizer, MoonLight v7.1 .mll layout previewer (nextPanel, shape/rotate/mirror), configurable flash auto-fitter, and LAN uploader for MoonLight ESP32 and HUB75 LED boards." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
@@ -24,7 +24,7 @@
       </div>
     </div>
     <div class="topbar-meta">
-      <div id="topbar-spec" class="spec-readout">128×128 · 15 fps · AVI · Flash ≤256 KB</div>
+      <div id="topbar-spec" class="spec-readout">128×128 · 15 fps · AVI · Flash ≤512 KB</div>
       <nav class="topbar-links" aria-label="Related links">
         <a href="https://gk-triumvirate.github.io/MoonLight/install/" target="_blank" rel="noopener">Web Installer</a>
         <a href="https://github.com/GK-Triumvirate/MoonLight" target="_blank" rel="noopener">MoonLight Fork</a>
@@ -60,10 +60,16 @@
             <button id="view-mll" data-view="mll" type="button">.mll Physical LEDs</button>
             <button id="view-flat" data-view="flat" type="button">Flat Pixels</button>
           </div>
-          <label class="checkbox-row" style="font-size:12px;">
-            <input id="corner-markers" type="checkbox" />
-            R/G/B/W corner markers
-          </label>
+          <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+            <label class="checkbox-row" style="font-size:12px;">
+              <input id="panel-overlay" type="checkbox" checked />
+              Panel bounds
+            </label>
+            <label class="checkbox-row" style="font-size:12px;">
+              <input id="corner-markers" type="checkbox" />
+              R/G/B/W corners
+            </label>
+          </div>
         </div>
 
         <div id="stage-bezel" class="stage-bezel">
@@ -87,7 +93,7 @@
       <div class="panel export-panel">
         <div class="budget-header">
           <span class="budget-title">Output &amp; ESP32 Storage Budget</span>
-          <span id="budget-nums" class="budget-nums">Not converted yet · Cap: 256 KB LittleFS</span>
+          <span id="budget-nums" class="budget-nums">Not converted yet · Target: 512 KB Flash</span>
         </div>
         <div class="budget-bar">
           <div id="budget-fill" class="budget-fill"></div>
@@ -135,11 +141,11 @@
           <div class="row-2">
             <div class="field">
               <label for="custom-width">Width (px)</label>
-              <input id="custom-width" type="number" min="1" max="512" value="128" />
+              <input id="custom-width" type="number" min="1" max="1024" value="128" />
             </div>
             <div class="field">
               <label for="custom-height">Height (px)</label>
-              <input id="custom-height" type="number" min="1" max="512" value="128" />
+              <input id="custom-height" type="number" min="1" max="1024" value="128" />
             </div>
           </div>
           <div class="chip-row" aria-label="Quick resolutions">
@@ -169,7 +175,7 @@
             <select id="mll-preset-select"></select>
           </div>
 
-          <div id="mll-summary" class="mll-summary">GridLayout · 32×32 · 1,024 LEDs</div>
+          <div id="mll-summary" class="mll-summary">Stacked128RoundLayout · 128×128 · 2× 128×64</div>
 
           <div id="mll-controls-wrap">
             <p class="section-label">Layout Controls (from defineControls)</p>
@@ -184,6 +190,49 @@
             <textarea id="mll-source" class="code-editor" spellcheck="false"></textarea>
           </div>
         </div>
+
+        <div class="divider"></div>
+
+        <!-- MoonLight v7.1 Whole-Wall Shape & Orientation -->
+        <div class="field-group">
+          <p class="section-label">Whole-Wall Shape &amp; Orientation (MoonLight v7.1)</p>
+          <div class="row-2" style="grid-template-columns: 1.2fr 0.9fr 0.9fr;">
+            <div class="field">
+              <label for="wall-shape">Shape</label>
+              <select id="wall-shape">
+                <option value="rectangle" selected>rectangle</option>
+                <option value="circle">circle</option>
+                <option value="ellipse">ellipse</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wall-rotate">Rotate</label>
+              <select id="wall-rotate">
+                <option value="0" selected>0°</option>
+                <option value="90">90°</option>
+                <option value="180">180°</option>
+                <option value="270">270°</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wall-mirror">Mirror</label>
+              <select id="wall-mirror">
+                <option value="none" selected>none</option>
+                <option value="X">X</option>
+                <option value="Y">Y</option>
+                <option value="XY">XY</option>
+              </select>
+            </div>
+          </div>
+          <label class="checkbox-row">
+            <input id="bake-mask" type="checkbox" checked />
+            Bake dark shape/.mll mask into exported file (smaller JPEG/GIF)
+          </label>
+          <label class="checkbox-row">
+            <input id="bake-transform" type="checkbox" />
+            Bake rotate/mirror into file (off = MoonLight board transforms it)
+          </label>
+        </div>
       </div>
 
       <!-- TAB 2: Encode & Grade -->
@@ -195,7 +244,7 @@
               <label for="output-format">Container / Codec</label>
               <select id="output-format">
                 <option value="avi" selected>MJPEG .avi (RIFF — ESP32 Default)</option>
-                <option value="mjpeg">Raw .mjpeg Stream (ESP32 Compact)</option>
+                <option value="mjpeg">Raw .mjpeg Stream (Fixed 25 fps on ESP32)</option>
                 <option value="gif">Animated .gif (GIF89a — All Boards)</option>
                 <option value="mp4">MJPEG .mp4 (Host / Computer Only)</option>
                 <option value="ppm">Binary P6 .ppm (Lossless Fixture)</option>
@@ -204,14 +253,23 @@
             <div class="field">
               <label for="storage-target">Board Storage</label>
               <select id="storage-target">
-                <option value="flash">LittleFS Flash (≤256 KB)</option>
+                <option value="flash">LittleFS Flash (/videos, /gifs)</option>
                 <option value="sd">SD Card (/sd/, Unlimited)</option>
               </select>
             </div>
           </div>
+          <div id="flash-budget-wrap" class="field">
+            <label for="flash-budget">Flash Target Budget (v7.1 streams up to free space)</label>
+            <select id="flash-budget">
+              <option value="262144">256 KB (Compact / legacy)</option>
+              <option value="524288" selected>512 KB (Recommended for 8 MB flash)</option>
+              <option value="1048576">1 MB (16 MB flash / long clips)</option>
+              <option value="0">No cap (fit to board free space)</option>
+            </select>
+          </div>
           <label class="checkbox-row">
             <input id="auto-fit" type="checkbox" checked />
-            Auto-fit under 256 KB LittleFS flash upload limit
+            Auto-fit quality &amp; frames under selected Flash target budget
           </label>
         </div>
 
@@ -339,14 +397,27 @@
         </div>
 
         <div class="field-group">
-          <p class="section-label">MoonLight Board Connection</p>
+          <p class="section-label">MoonLight Board Connection &amp; Wall Sync</p>
           <div class="field">
             <label for="board-host">Board IP or mDNS Hostname</label>
             <div style="display:flex; gap:8px;">
               <input id="board-host" type="text" value="moonlight.local" placeholder="192.168.1.50 or moonlight.local" />
-              <button id="ping-board-btn" class="btn btn-sm" type="button">Test</button>
+              <button id="ping-board-btn" class="btn btn-sm" type="button">Test &amp; Read</button>
             </div>
           </div>
+
+          <div id="board-sync-box" class="mll-summary hidden" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span id="board-sync-text"></span>
+            <button id="apply-board-wall-btn" class="btn btn-sm btn-primary" type="button">Apply Board Wall</button>
+          </div>
+
+          <details style="font-size:12px; color:var(--text-muted);">
+            <summary style="cursor:pointer;">Offline / HTTPS fallback: paste <code>/api/state</code> JSON</summary>
+            <div style="display:flex; flex-direction:column; gap:6px; margin-top:8px;">
+              <textarea id="board-state-json" class="code-editor" style="min-height:72px;" placeholder='Paste JSON from http://<board-ip>/api/state or /api/modules/Layouts'></textarea>
+              <button id="parse-board-json-btn" class="btn btn-sm" type="button">Read Wall from JSON</button>
+            </div>
+          </details>
 
           <div class="field">
             <label for="upload-filename">Destination Filename</label>
@@ -358,7 +429,10 @@
             <span id="upload-target-path">/videos/synthwave_128x128.avi</span>
           </div>
 
-          <button id="upload-btn" class="btn btn-primary" type="button">Upload to MoonLight Board</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="upload-btn" class="btn btn-primary" style="flex:1;" type="button">Upload Media to Board</button>
+            <button id="upload-mll-btn" class="btn" type="button">Upload .mll to /moonlive/</button>
+          </div>
 
           <div id="upload-progress-wrap" class="budget-bar hidden">
             <div id="upload-progress-fill" class="budget-fill"></div>
